@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Nodyn
+Comment=Nostr client for COSMIC
+Exec=nodyn %U
+Icon=io.threenine.Nodyn
+Terminal=false
+StartupNotify=true
+Categories=Network;Chat;COSMIC;
+Keywords=Nostr;Social;COSMIC;

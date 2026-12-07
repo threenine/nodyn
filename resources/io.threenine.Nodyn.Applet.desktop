@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Nodyn
+Comment=Nostr mentions, replies and messages in the panel
+Exec=nodyn-applet
+Icon=io.threenine.Nodyn
+Terminal=false
+Categories=COSMIC;
+Keywords=Nostr;COSMIC;
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
+X-CosmicShrinkable=true
+X-OverflowPriority=10
