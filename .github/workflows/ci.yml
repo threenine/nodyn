@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake libexpat1-dev libfontconfig-dev libfreetype-dev \
+            libxkbcommon-dev libwayland-dev pkg-config
+
+      # Installs the toolchain and components pinned in rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # Build each binary on its own, as `just build-release` does, so the applet
+      # is checked without the app's features.
+      - name: Build applet
+        run: cargo build -p nodyn-applet --locked
+
+      - name: Build app
+        run: cargo build -p nodyn-app --locked
+
+      - name: Applet has no wgpu renderer
+        run: |
+          if cargo tree -p nodyn-applet -e features -i iced_renderer --locked \
+              | grep -q 'iced_renderer feature "wgpu"'; then
+            echo "::error::nodyn-applet enables the wgpu renderer"
+            exit 1
+          fi
