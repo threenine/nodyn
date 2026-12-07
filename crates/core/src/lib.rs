@@ -1,0 +1,28 @@
+//! Shared logic for the Nodyn applet and app.
+//!
+//! This crate holds no UI code. It will own the Nostr client, the NIP-46 remote
+//! signer, the local event store and settings, behind Nodyn's own interfaces so the
+//! fast-moving `nostr-sdk` and `nostr-connect` APIs stay out of the UI crates.
+//!
+//! Nodyn never receives, stores, generates or logs the user's private key. Every
+//! signature, encryption and decryption goes to a remote signer over NIP-46.
+
+/// Application ID of the full desktop app. Also used as the shared cosmic-config ID.
+pub const APP_ID: &str = "io.threenine.Nodyn";
+
+/// Application ID of the panel applet.
+pub const APPLET_ID: &str = "io.threenine.Nodyn.Applet";
+
+/// Display name.
+pub const NAME: &str = "Nodyn";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applet_id_is_namespaced_under_app_id() {
+        assert!(APPLET_ID.starts_with(APP_ID));
+        assert_ne!(APPLET_ID, APP_ID);
+    }
+}

@@ -1,0 +1,34 @@
+# Nodyn Source: Agent Context
+
+Read this before changing code in this repository.
+
+Product context, requirements and decisions live outside this repository, in the threenine
+workspace at `10-products/nodyn/` (tracking issue threenine/workspace#92). Read
+`product-brief.md`, `architecture/README.md` and `skills/branching-strategy.md` there before
+architecture or branch work.
+
+## Rules
+
+- **No private keys.** No code path may accept, store, generate or log the user's nsec,
+  `ncryptsec` or hex private key. Signing, encryption and decryption go only through NIP-46.
+  The NIP-46 client keypair and bunker URI go in the system keyring, never in config, cache
+  or logs.
+- `crates/core` has no UI code. Wrap `nostr-sdk` and `nostr-connect` behind Nodyn's own traits
+  there; their APIs still break between minor versions.
+- libcosmic is pinned by `rev` in the root `Cargo.toml`. Bump it in its own pull request, never
+  with feature work. Commit `Cargo.lock`.
+- The applet must not enable libcosmic's `wgpu` feature, so it renders with tiny-skia. Release
+  builds build each binary on its own (`just build-release`) so workspace feature unification does
+  not add it. Check with `cargo tree -p nodyn-applet -e features -i iced_renderer`: no `wgpu`
+  feature should appear. (At the pinned rev libcosmic's `wayland` feature still compiles the
+  `iced_wgpu` crate; that is upstream and expected.)
+- App ID `io.threenine.Nodyn` (also the shared cosmic-config ID); applet ID
+  `io.threenine.Nodyn.Applet`. Both live in `nodyn-core`.
+- Before a pull request: `cargo fmt --all --check`, `just check` (or
+  `cargo clippy --workspace --all-targets -- -D warnings`) and `cargo test --workspace`.
+
+## Branches
+
+Short-lived branches from `master` in worktrees beside the clone
+(`~/code/threenine/nodyn/source-<branch-slug>/`). Pull requests into `master`; only the owner
+merges.

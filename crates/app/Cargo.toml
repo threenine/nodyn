@@ -1,0 +1,22 @@
+[package]
+name = "nodyn-app"
+description = "Nodyn desktop app for COSMIC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nodyn"
+path = "src/main.rs"
+
+[dependencies]
+nodyn-core.workspace = true
+
+[dependencies.libcosmic]
+workspace = true
+features = ["dbus-config", "multi-window", "single-instance", "tokio", "wayland", "wgpu", "winit"]
+
+[lints]
+workspace = true

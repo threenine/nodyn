@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/applet", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+repository = "https://github.com/threenine/nodyn"
+publish = false
+
+[workspace.dependencies]
+nodyn-core = { path = "crates/core" }
+
+# libcosmic is not on crates.io. Pin it to one commit and bump the rev in its own
+# pull request, never alongside feature work. Each crate chooses its own features.
+[workspace.dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+rev = "2307d94f5d415b4488c642bc110e1b8e86a584af"
+default-features = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"

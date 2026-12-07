@@ -1,0 +1,23 @@
+[package]
+name = "nodyn-applet"
+description = "Nodyn panel applet for COSMIC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nodyn-applet"
+path = "src/main.rs"
+
+[dependencies]
+nodyn-core.workspace = true
+
+# No `wgpu`: applets render in software to keep memory low (libcosmic book).
+[dependencies.libcosmic]
+workspace = true
+features = ["applet", "applet-token", "dbus-config", "multi-window", "tokio", "wayland", "winit"]
+
+[lints]
+workspace = true

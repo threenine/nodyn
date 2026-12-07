@@ -1,0 +1,4 @@
+[toolchain]
+# At or above libcosmic's MSRV (1.93). Matches pop-os/cosmic-applets.
+channel = "1.95"
+components = ["clippy", "rustfmt"]
