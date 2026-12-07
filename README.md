@@ -49,4 +49,4 @@ for release: building them together unifies features, which would add `wgpu` to 
 
 ## Licence
 
-To be decided.
+MIT. See [`LICENSE`](LICENSE).
