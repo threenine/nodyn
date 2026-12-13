@@ -118,6 +118,7 @@ impl SessionStore for KeyringStore {
 
     async fn clear(&self) -> Result<(), SignInError> {
         let keyring = Self::keyring().await?;
+        keyring.unlock().await.map_err(keyring_error)?;
         keyring.delete(&ATTRIBUTES).await.map_err(keyring_error)
     }
 }

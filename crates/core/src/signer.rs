@@ -67,6 +67,21 @@ pub enum SignInError {
     /// The saved session could not be read.
     #[error("The saved sign-in is unreadable: {0}")]
     CorruptSession(String),
+    /// There is no saved session to reconnect with.
+    #[error("There is no saved sign-in. Sign in again.")]
+    NoSession,
+}
+
+impl SignInError {
+    /// True if the saved session can never work again and should be deleted, as
+    /// opposed to a signer that is only offline for now.
+    #[must_use]
+    pub fn ends_session(&self) -> bool {
+        matches!(
+            self,
+            Self::AccountChanged | Self::CorruptSession(_) | Self::NoSession
+        )
+    }
 }
 
 impl From<nostr_connect::error::Error> for SignInError {
@@ -363,6 +378,16 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(!format!("{request:?}").contains(&secret));
+    }
+
+    #[test]
+    fn only_permanent_failures_end_the_session() {
+        assert!(SignInError::AccountChanged.ends_session());
+        assert!(SignInError::NoSession.ends_session());
+        assert!(SignInError::CorruptSession("x".into()).ends_session());
+        assert!(!SignInError::Timeout.ends_session());
+        assert!(!SignInError::Signer("offline".into()).ends_session());
+        assert!(!SignInError::Keyring("locked".into()).ends_session());
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use cosmic::iced::{Alignment, Length};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nodyn_core::account::{AccountState, state_config};
-use nodyn_core::session::{KeyringStore, SessionStore};
+use nodyn_core::session::{KeyringStore, Session, SessionStore};
 use nodyn_core::signer::{
     self, AuthUrlCallback, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
 };
@@ -45,41 +45,52 @@ enum Account {
         uri: String,
         qr: Option<Box<qr_code::Data>>,
     },
-    /// `signer` is `None` while the signer cannot be reached: reading still works,
-    /// signing does not.
+    /// Signed in. The `npub` comes from the saved session, so it shows even while
+    /// the signer cannot be reached.
     SignedIn {
         npub: String,
-        signer: Option<RemoteSigner>,
+        link: Link,
     },
 }
 
-/// What happened when the app tried to restore the saved session.
-#[derive(Debug, Clone)]
-pub enum Restored {
-    NoSession,
+/// The connection to the signer while signed in.
+enum Link {
     Connected(RemoteSigner),
-    /// The session is kept, but the signer did not answer.
-    Offline {
+    /// Reconnecting from the saved session.
+    Reconnecting,
+    /// The signer did not answer: reading still works, signing does not.
+    Offline,
+}
+
+/// What the app found in the keyring at startup.
+#[derive(Debug, Clone)]
+pub enum Loaded {
+    NoSession,
+    Session {
         npub: String,
-        error: SignInError,
+        session: Session,
     },
     /// The session cannot be used and has been deleted.
     Discarded(SignInError),
     KeyringFailed(SignInError),
 }
 
+/// Tells one sign-in or reconnect attempt from another, so a result that arrives
+/// after the user has moved on (Cancel, Sign out, a newer attempt) is ignored.
+type Attempt = u64;
+
 #[derive(Debug, Clone)]
 pub enum Message {
-    Restored(Restored),
+    Loaded(Loaded),
     BunkerInput(Typed),
     ToggleBunkerVisible,
     ConnectBunker,
     ShowQrCode,
     CopyUri,
     Cancel,
-    SignInFinished(Result<SignedIn, SignInError>),
+    SignInFinished(Attempt, Result<SignedIn, SignInError>),
     Retry,
-    Reconnected(Result<RemoteSigner, SignInError>),
+    Reconnected(Attempt, Result<RemoteSigner, SignInError>),
     SignOut,
     SignedOut(Result<(), SignInError>),
     DismissError,
@@ -91,8 +102,10 @@ pub struct App {
     bunker_input: Typed,
     bunker_visible: bool,
     error: Option<String>,
-    /// Aborts the sign-in in progress when the user presses Cancel.
+    /// Aborts the sign-in or reconnect in progress.
     pending: Option<Handle>,
+    /// The current attempt. Results from any other attempt are stale.
+    attempt: Attempt,
 }
 
 impl cosmic::Application for App {
@@ -119,21 +132,22 @@ impl cosmic::Application for App {
             bunker_visible: false,
             error: None,
             pending: None,
+            attempt: 0,
         };
-        let restore = cosmic::task::future(async { Message::Restored(restore_session().await) });
-        (app, Task::batch([title, restore]))
+        let load = cosmic::task::future(async { Message::Loaded(load_session().await) });
+        (app, Task::batch([title, load]))
     }
 
     fn view(&self) -> Element<'_, Message> {
         let content = match &self.account {
-            Account::Restoring => waiting("Connecting to your signer…", None),
+            Account::Restoring => waiting("Loading your sign-in…", None),
             Account::SignedOut => self.sign_in_view(),
             Account::WaitingForBunker => waiting(
                 "Waiting for your signer. Approve the connection there if it asks.",
                 Some(Message::Cancel),
             ),
             Account::WaitingForScan { qr, .. } => scan_view(qr.as_deref()),
-            Account::SignedIn { npub, signer } => account_view(npub, signer.is_some()),
+            Account::SignedIn { npub, link } => account_view(npub, link),
         };
 
         let mut column = widget::Column::new().spacing(16).max_width(480);
@@ -153,7 +167,7 @@ impl cosmic::Application for App {
 
     fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
-            Message::Restored(outcome) => self.restored(outcome),
+            Message::Loaded(loaded) => return self.loaded(loaded),
             Message::BunkerInput(text) => self.bunker_input = text,
             Message::ToggleBunkerVisible => self.bunker_visible = !self.bunker_visible,
             Message::ConnectBunker => return self.connect_bunker(),
@@ -164,46 +178,33 @@ impl cosmic::Application for App {
                 }
             }
             Message::Cancel => {
-                if let Some(handle) = self.pending.take() {
-                    handle.abort();
+                if self.is_waiting() {
+                    self.stop_pending();
+                    self.account = Account::SignedOut;
                 }
-                self.account = Account::SignedOut;
             }
-            Message::SignInFinished(result) => {
-                self.pending = None;
-                match result {
-                    Ok(signed_in) => {
-                        self.error = None;
-                        self.bunker_input = Typed::default();
-                        self.signed_in(signed_in.signer.npub(), Some(signed_in.signer));
-                    }
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                        self.account = Account::SignedOut;
-                    }
-                }
+            Message::SignInFinished(attempt, result) => {
+                return self.sign_in_finished(attempt, result);
             }
             Message::Retry => {
-                self.error = None;
-                return cosmic::task::future(async {
-                    let result = match KeyringStore.load().await {
-                        Ok(Some(session)) => signer::restore(&session, open_auth_url()).await,
-                        Ok(None) => Err(SignInError::CorruptSession("no saved session".into())),
-                        Err(error) => Err(error),
-                    };
-                    Message::Reconnected(result)
-                });
+                if let Account::SignedIn { link, .. } = &mut self.account
+                    && matches!(link, Link::Offline)
+                {
+                    *link = Link::Reconnecting;
+                    self.error = None;
+                    return self.reconnect(None);
+                }
             }
-            Message::Reconnected(result) => match result {
-                Ok(signer) => self.signed_in(signer.npub(), Some(signer)),
-                Err(error) => self.error = Some(error.to_string()),
-            },
+            Message::Reconnected(attempt, result) => return self.reconnected(attempt, result),
             Message::SignOut => {
-                let signer = match &mut self.account {
-                    Account::SignedIn { signer, .. } => signer.take(),
+                self.stop_pending();
+                let signer = match std::mem::replace(&mut self.account, Account::SignedOut) {
+                    Account::SignedIn {
+                        link: Link::Connected(signer),
+                        ..
+                    } => Some(signer),
                     _ => None,
                 };
-                self.account = Account::SignedOut;
                 publish_account(None);
                 return cosmic::task::future(async move {
                     if let Some(signer) = signer {
@@ -226,28 +227,145 @@ impl cosmic::Application for App {
 }
 
 impl App {
-    fn restored(&mut self, outcome: Restored) {
-        match outcome {
-            Restored::NoSession => {
-                self.account = Account::SignedOut;
-                publish_account(None);
+    fn loaded(&mut self, loaded: Loaded) -> Task<cosmic::Action<Message>> {
+        match loaded {
+            Loaded::NoSession => self.sign_out_locally(None),
+            Loaded::Session { npub, session } => {
+                // Show the account straight away and reconnect behind it, so an
+                // offline signer does not hold up the app.
+                publish_account(Some(npub.clone()));
+                self.account = Account::SignedIn {
+                    npub,
+                    link: Link::Reconnecting,
+                };
+                return self.reconnect(Some(session));
             }
-            Restored::Connected(signer) => self.signed_in(signer.npub(), Some(signer)),
-            Restored::Offline { npub, error } => {
-                self.error = Some(error.to_string());
-                self.signed_in(npub, None);
-            }
-            Restored::Discarded(error) | Restored::KeyringFailed(error) => {
-                self.error = Some(error.to_string());
-                self.account = Account::SignedOut;
-                publish_account(None);
+            Loaded::Discarded(error) | Loaded::KeyringFailed(error) => {
+                self.sign_out_locally(Some(error));
             }
         }
+        Task::none()
     }
 
-    fn signed_in(&mut self, npub: String, signer: Option<RemoteSigner>) {
-        publish_account(Some(npub.clone()));
-        self.account = Account::SignedIn { npub, signer };
+    /// Shows the sign-in page, with an optional error, and tells the applet.
+    fn sign_out_locally(&mut self, error: Option<SignInError>) {
+        if let Some(error) = error {
+            self.error = Some(error.to_string());
+        }
+        self.account = Account::SignedOut;
+        publish_account(None);
+    }
+
+    fn is_waiting(&self) -> bool {
+        matches!(
+            self.account,
+            Account::WaitingForBunker | Account::WaitingForScan { .. }
+        )
+    }
+
+    /// Aborts the attempt in progress and makes any result it still sends stale.
+    fn stop_pending(&mut self) {
+        if let Some(handle) = self.pending.take() {
+            handle.abort();
+        }
+        self.attempt += 1;
+    }
+
+    fn sign_in_finished(
+        &mut self,
+        attempt: Attempt,
+        result: Result<SignedIn, SignInError>,
+    ) -> Task<cosmic::Action<Message>> {
+        if attempt != self.attempt || !self.is_waiting() {
+            // The user cancelled, but the signer answered first. The sign-in task
+            // already saved the session, so undo that too.
+            if let Ok(signed_in) = result {
+                return Task::future(async move {
+                    signed_in.signer.shutdown().await;
+                    let _ = KeyringStore.clear().await;
+                })
+                .discard();
+            }
+            return Task::none();
+        }
+        self.pending = None;
+        match result {
+            Ok(signed_in) => {
+                self.error = None;
+                self.bunker_input = Typed::default();
+                let npub = signed_in.signer.npub();
+                publish_account(Some(npub.clone()));
+                self.account = Account::SignedIn {
+                    npub,
+                    link: Link::Connected(signed_in.signer),
+                };
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.account = Account::SignedOut;
+            }
+        }
+        Task::none()
+    }
+
+    /// Reconnects from `session`, or from the keyring if `None`.
+    fn reconnect(&mut self, session: Option<Session>) -> Task<cosmic::Action<Message>> {
+        self.start(move |attempt| async move {
+            let session = match session {
+                Some(session) => Ok(session),
+                None => KeyringStore
+                    .load()
+                    .await
+                    .and_then(|saved| saved.ok_or(SignInError::NoSession)),
+            };
+            let result = match session {
+                Ok(session) => signer::restore(&session, open_auth_url()).await,
+                Err(error) => Err(error),
+            };
+            Message::Reconnected(attempt, result)
+        })
+    }
+
+    fn reconnected(
+        &mut self,
+        attempt: Attempt,
+        result: Result<RemoteSigner, SignInError>,
+    ) -> Task<cosmic::Action<Message>> {
+        let current = attempt == self.attempt
+            && matches!(
+                self.account,
+                Account::SignedIn {
+                    link: Link::Reconnecting,
+                    ..
+                }
+            );
+        if !current {
+            // The user signed out meanwhile: close the connection and keep them
+            // signed out.
+            if let Ok(signer) = result {
+                return Task::future(signer.shutdown()).discard();
+            }
+            return Task::none();
+        }
+        self.pending = None;
+        let Account::SignedIn { link, .. } = &mut self.account else {
+            return Task::none();
+        };
+        match result {
+            Ok(signer) => *link = Link::Connected(signer),
+            Err(error) if error.ends_session() => {
+                self.sign_out_locally(Some(error));
+                return Task::future(async {
+                    let _ = KeyringStore.clear().await;
+                })
+                .discard();
+            }
+            Err(error) => {
+                *link = Link::Offline;
+                self.error = Some(error.to_string());
+            }
+        }
+        Task::none()
     }
 
     fn connect_bunker(&mut self) -> Task<cosmic::Action<Message>> {
@@ -264,7 +382,10 @@ impl App {
         };
         self.error = None;
         self.account = Account::WaitingForBunker;
-        self.start(async move { sign_in(signer::connect_bunker(uri, open_auth_url()).await).await })
+        self.start(move |attempt| async move {
+            let result = sign_in(signer::connect_bunker(uri, open_auth_url()).await).await;
+            Message::SignInFinished(attempt, result)
+        })
     }
 
     fn show_qr_code(&mut self) -> Task<cosmic::Action<Message>> {
@@ -273,15 +394,19 @@ impl App {
         let qr = qr_code::Data::new(&uri).ok().map(Box::new);
         self.error = None;
         self.account = Account::WaitingForScan { uri, qr };
-        self.start(async move { sign_in(request.connect(open_auth_url()).await).await })
+        self.start(move |attempt| async move {
+            let result = sign_in(request.connect(open_auth_url()).await).await;
+            Message::SignInFinished(attempt, result)
+        })
     }
 
-    fn start(
-        &mut self,
-        future: impl Future<Output = Result<SignedIn, SignInError>> + Send + 'static,
-    ) -> Task<cosmic::Action<Message>> {
-        let (task, handle) =
-            cosmic::task::future(async move { Message::SignInFinished(future.await) }).abortable();
+    /// Starts a new attempt, replacing any in progress, and keeps its abort handle.
+    fn start<F>(&mut self, attempt: impl FnOnce(Attempt) -> F) -> Task<cosmic::Action<Message>>
+    where
+        F: Future<Output = Message> + Send + 'static,
+    {
+        self.stop_pending();
+        let (task, handle) = cosmic::task::future(attempt(self.attempt)).abortable();
         self.pending = Some(handle);
         task
     }
@@ -353,17 +478,22 @@ fn scan_view(qr: Option<&qr_code::Data>) -> Element<'_, Message> {
         .into()
 }
 
-fn account_view(npub: &str, connected: bool) -> Element<'_, Message> {
-    let status: Element<'_, Message> = if connected {
-        widget::text::body("Connected to your signer.").into()
-    } else {
-        widget::Column::new()
+fn account_view<'a>(npub: &'a str, link: &Link) -> Element<'a, Message> {
+    let status: Element<'_, Message> = match link {
+        Link::Connected(_) => widget::text::body("Connected to your signer.").into(),
+        Link::Reconnecting => widget::Row::new()
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(widget::progress_bar::indeterminate_circular().size(16.0))
+            .push(widget::text::body("Reconnecting to your signer…"))
+            .into(),
+        Link::Offline => widget::Column::new()
             .spacing(8)
             .push(widget::text::body(
                 "Your signer cannot be reached, so Nodyn cannot sign or post. Reading still works.",
             ))
             .push(widget::button::standard("Try again").on_press(Message::Retry))
-            .into()
+            .into(),
     };
 
     widget::Column::new()
@@ -389,28 +519,25 @@ async fn sign_in(result: Result<SignedIn, SignInError>) -> Result<SignedIn, Sign
     Ok(signed_in)
 }
 
-async fn restore_session() -> Restored {
-    let session = match KeyringStore.load().await {
-        Ok(Some(session)) => session,
-        Ok(None) => return Restored::NoSession,
+/// Reads the saved session. Reconnecting happens afterwards, in the background.
+async fn load_session() -> Loaded {
+    match KeyringStore.load().await {
+        Ok(Some(session)) => {
+            if let Some(npub) = session.npub() {
+                Loaded::Session { npub, session }
+            } else {
+                let _ = KeyringStore.clear().await;
+                Loaded::Discarded(SignInError::CorruptSession(
+                    "the saved public key is invalid".into(),
+                ))
+            }
+        }
+        Ok(None) => Loaded::NoSession,
         Err(error @ SignInError::CorruptSession(_)) => {
             let _ = KeyringStore.clear().await;
-            return Restored::Discarded(error);
+            Loaded::Discarded(error)
         }
-        Err(error) => return Restored::KeyringFailed(error),
-    };
-    match signer::restore(&session, open_auth_url()).await {
-        Ok(signer) => Restored::Connected(signer),
-        Err(error @ (SignInError::AccountChanged | SignInError::CorruptSession(_))) => {
-            let _ = KeyringStore.clear().await;
-            Restored::Discarded(error)
-        }
-        Err(error) => match session.npub() {
-            Some(npub) => Restored::Offline { npub, error },
-            None => Restored::Discarded(SignInError::CorruptSession(
-                "the saved public key is invalid".into(),
-            )),
-        },
+        Err(error) => Loaded::KeyringFailed(error),
     }
 }
 
@@ -418,8 +545,14 @@ async fn restore_session() -> Restored {
 /// `https` URLs through.
 fn open_auth_url() -> AuthUrlCallback {
     Arc::new(|url: String| {
-        if let Err(error) = std::process::Command::new("xdg-open").arg(&url).spawn() {
-            eprintln!("nodyn: could not open the signer's approval page: {error}");
+        match std::process::Command::new("xdg-open").arg(&url).spawn() {
+            // Reap xdg-open when it exits so it does not linger as a zombie.
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(error) => eprintln!("nodyn: could not open the signer's approval page: {error}"),
         }
     })
 }
