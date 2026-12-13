@@ -20,6 +20,14 @@ git = "https://github.com/pop-os/libcosmic"
 rev = "2307d94f5d415b4488c642bc110e1b8e86a584af"
 default-features = false
 
+# Same repository and rev as libcosmic, so Cargo resolves one copy. Used by
+# `nodyn-core` for the shared account state without pulling in UI code.
+[workspace.dependencies.cosmic-config]
+git = "https://github.com/pop-os/libcosmic"
+rev = "2307d94f5d415b4488c642bc110e1b8e86a584af"
+default-features = false
+features = ["macro"]
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

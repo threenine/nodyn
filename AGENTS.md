@@ -15,6 +15,9 @@ architecture or branch work.
   or logs.
 - `crates/core` has no UI code. Wrap `nostr-sdk` and `nostr-connect` behind Nodyn's own traits
   there; their APIs still break between minor versions.
+- `nodyn-core`'s `signer` feature (NIP-46 via `nostr-connect`, keyring via `oo7`) is enabled
+  only by the app. The applet must not enable it: it reads the signed-in `npub` from the shared
+  account state (`nodyn_core::account`) and never talks to a signer.
 - libcosmic is pinned by `rev` in the root `Cargo.toml`. Bump it in its own pull request, never
   with feature work. Commit `Cargo.lock`.
 - The applet must not enable libcosmic's `wgpu` feature, so it renders with tiny-skia. Release
