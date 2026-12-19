@@ -36,7 +36,19 @@ impl cosmic::Application for App {
 
     fn init(core: cosmic::Core, _flags: Flags) -> (Self, Task<cosmic::Action<Message>>) {
         let title = core.set_title(None, nodyn_core::NAME.to_string());
-        (Self { core }, title)
+        (
+            Self { core },
+            Task::batch([title, crate::theme::load_fonts()]),
+        )
+    }
+
+    /// Keeps the threenine theme when the user switches COSMIC between light and dark.
+    fn system_theme_mode_update(
+        &mut self,
+        _keys: &[&'static str],
+        mode: &cosmic::cosmic_theme::ThemeMode,
+    ) -> Task<cosmic::Action<Message>> {
+        cosmic::command::set_theme(crate::theme::brand(mode.is_dark))
     }
 
     fn view(&self) -> Element<'_, Message> {

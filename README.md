@@ -50,3 +50,7 @@ for release: building them together unifies features, which would add `wgpu` to 
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE).
+
+The app bundles the Open Sans typeface (`resources/fonts/`), copyright 2010-2011 Google
+Corporation, under the Apache License 2.0. See
+[`resources/fonts/LICENSE-Apache-2.0`](resources/fonts/LICENSE-Apache-2.0).
