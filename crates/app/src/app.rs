@@ -135,7 +135,16 @@ impl cosmic::Application for App {
             attempt: 0,
         };
         let load = cosmic::task::future(async { Message::Loaded(load_session().await) });
-        (app, Task::batch([title, load]))
+        (app, Task::batch([title, crate::theme::load_fonts(), load]))
+    }
+
+    /// Keeps the threenine theme when the user switches COSMIC between light and dark.
+    fn system_theme_mode_update(
+        &mut self,
+        _keys: &[&'static str],
+        mode: &cosmic::cosmic_theme::ThemeMode,
+    ) -> Task<cosmic::Action<Message>> {
+        cosmic::command::set_theme(crate::theme::brand(mode.is_dark))
     }
 
     fn view(&self) -> Element<'_, Message> {
