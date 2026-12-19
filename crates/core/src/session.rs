@@ -1,0 +1,190 @@
+//! Where a NIP-46 session is kept between runs.
+//!
+//! A [`Session`] holds Nodyn's own NIP-46 client key and the bunker URI with its
+//! one-time secret removed. It never holds the user's private key. It is stored as one
+//! item in the system keyring (Secret Service, or the portal-backed file keyring in a
+//! sandbox) and nowhere else.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::signer::SignInError;
+
+/// Keyring attributes that identify Nodyn's session item.
+const ATTRIBUTES: [(&str, &str); 2] = [("application", crate::APP_ID), ("kind", "nip46-session")];
+
+/// Label shown in keyring managers such as Seahorse.
+const LABEL: &str = "Nodyn remote signer session";
+
+/// A saved NIP-46 session.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// Hex secret key of Nodyn's NIP-46 client keypair (not the user's key).
+    pub(crate) client_secret_key: String,
+    /// `bunker://` URI for the remote signer, without the one-time secret.
+    pub(crate) bunker_uri: String,
+    /// The user's public key, hex.
+    pub(crate) user_public_key: String,
+}
+
+impl Session {
+    /// The signed-in user's `npub`, so the app can show who is signed in even when
+    /// the signer cannot be reached.
+    #[must_use]
+    pub fn npub(&self) -> Option<String> {
+        use nostr::prelude::{PublicKey, ToBech32};
+        PublicKey::from_hex(&self.user_public_key)
+            .ok()
+            .and_then(|pk| pk.to_bech32().ok())
+    }
+}
+
+// Never print the client key or the bunker URI, so a session cannot reach logs.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("client_secret_key", &"<redacted>")
+            .field("bunker_uri", &"<redacted>")
+            .field("user_public_key", &self.user_public_key)
+            .finish()
+    }
+}
+
+/// Saves, loads and deletes the session.
+#[allow(async_fn_in_trait)]
+pub trait SessionStore {
+    /// Loads the saved session, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read or the item is unreadable.
+    async fn load(&self) -> Result<Option<Session>, SignInError>;
+
+    /// Saves the session, replacing any earlier one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be written.
+    async fn save(&self, session: &Session) -> Result<(), SignInError>;
+
+    /// Deletes the saved session. Succeeds if there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be written.
+    async fn clear(&self) -> Result<(), SignInError>;
+}
+
+/// The system keyring.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KeyringStore;
+
+impl KeyringStore {
+    async fn keyring() -> Result<oo7::Keyring, SignInError> {
+        oo7::Keyring::new().await.map_err(keyring_error)
+    }
+}
+
+impl SessionStore for KeyringStore {
+    async fn load(&self) -> Result<Option<Session>, SignInError> {
+        let keyring = Self::keyring().await?;
+        keyring.unlock().await.map_err(keyring_error)?;
+        let items = keyring
+            .search_items(&ATTRIBUTES)
+            .await
+            .map_err(keyring_error)?;
+        let Some(item) = items.first() else {
+            return Ok(None);
+        };
+        item.unlock().await.map_err(keyring_error)?;
+        let secret = item.secret().await.map_err(keyring_error)?;
+        serde_json::from_slice(secret.as_bytes())
+            .map(Some)
+            .map_err(|e| SignInError::CorruptSession(e.to_string()))
+    }
+
+    async fn save(&self, session: &Session) -> Result<(), SignInError> {
+        let json =
+            serde_json::to_vec(session).map_err(|e| SignInError::CorruptSession(e.to_string()))?;
+        let keyring = Self::keyring().await?;
+        keyring.unlock().await.map_err(keyring_error)?;
+        keyring
+            .create_item(LABEL, &ATTRIBUTES, json, true)
+            .await
+            .map_err(keyring_error)
+    }
+
+    async fn clear(&self) -> Result<(), SignInError> {
+        let keyring = Self::keyring().await?;
+        keyring.unlock().await.map_err(keyring_error)?;
+        keyring.delete(&ATTRIBUTES).await.map_err(keyring_error)
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn keyring_error(error: oo7::Error) -> SignInError {
+    SignInError::Keyring(error.to_string())
+}
+
+/// A store that keeps the session in memory only. For tests.
+#[derive(Debug, Default)]
+pub struct MemoryStore(Mutex<Option<Session>>);
+
+impl SessionStore for MemoryStore {
+    async fn load(&self) -> Result<Option<Session>, SignInError> {
+        Ok(self.0.lock().await.clone())
+    }
+
+    async fn save(&self, session: &Session) -> Result<(), SignInError> {
+        *self.0.lock().await = Some(session.clone());
+        Ok(())
+    }
+
+    async fn clear(&self) -> Result<(), SignInError> {
+        *self.0.lock().await = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Session {
+        Session {
+            client_secret_key: "6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e"
+                .into(),
+            bunker_uri: "bunker://79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3?relay=wss%3A%2F%2Frelay.example".into(),
+            user_public_key: "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"
+                .into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_store_round_trip() {
+        let store = MemoryStore::default();
+        assert_eq!(store.load().await.unwrap(), None);
+        store.save(&sample()).await.unwrap();
+        assert_eq!(store.load().await.unwrap(), Some(sample()));
+        store.clear().await.unwrap();
+        assert_eq!(store.load().await.unwrap(), None);
+    }
+
+    #[test]
+    fn debug_never_shows_secrets() {
+        let printed = format!("{:?}", sample());
+        assert!(!printed.contains("6b911fd3"));
+        assert!(!printed.contains("bunker://"));
+        assert!(printed.contains("<redacted>"));
+    }
+
+    #[test]
+    fn npub_from_saved_public_key() {
+        assert_eq!(
+            sample().npub().as_deref(),
+            Some("npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m")
+        );
+    }
+}

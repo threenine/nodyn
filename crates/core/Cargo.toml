@@ -8,7 +8,27 @@ repository.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# NIP-46 remote signing and the keyring session store. The app enables this; the
+# applet does not, so it never links nostr-sdk or talks to a signer.
+signer = ["dep:nostr", "dep:nostr-connect", "dep:oo7", "dep:serde_json", "dep:tokio"]
+
 [dependencies]
+cosmic-config.workspace = true
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+# nostr-connect is alpha and its API breaks between minor versions: pin exactly and
+# keep it behind the types in `signer`.
+nostr = { version = "0.45.10", optional = true }
+nostr-connect = { version = "=0.45.4", optional = true }
+oo7 = { version = "0.7.3", optional = true, default-features = false, features = ["tokio", "native_crypto"] }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", optional = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
 
 [lints]
 workspace = true

@@ -13,11 +13,20 @@ name = "nodyn"
 path = "src/main.rs"
 
 [dependencies]
-nodyn-core.workspace = true
+nodyn-core = { workspace = true, features = ["signer"] }
 
 [dependencies.libcosmic]
 workspace = true
-features = ["dbus-config", "multi-window", "single-instance", "tokio", "wayland", "wgpu", "winit"]
+features = [
+    "dbus-config",
+    "multi-window",
+    "qr_code",
+    "single-instance",
+    "tokio",
+    "wayland",
+    "wgpu",
+    "winit",
+]
 
 [lints]
 workspace = true
