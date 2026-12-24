@@ -25,8 +25,7 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// The `npub` shortened for small spaces such as the applet popup, for example
-    /// `npub1abcd…wxyz`.
+    /// The signed-in user's `npub`, shortened with [`shorten_npub`].
     #[must_use]
     pub fn short_npub(&self) -> Option<String> {
         self.npub.as_deref().map(shorten_npub)
@@ -42,7 +41,10 @@ pub fn state_config() -> Result<Config, cosmic_config::Error> {
     Config::new_state(crate::APP_ID, AccountState::VERSION)
 }
 
-fn shorten_npub(npub: &str) -> String {
+/// Shortens an `npub` for small spaces such as the applet popup, for example
+/// `npub1abcd…wxyz`.
+#[must_use]
+pub fn shorten_npub(npub: &str) -> String {
     const HEAD: usize = 9; // "npub1" plus four characters
     const TAIL: usize = 4;
     if !npub.is_ascii() || npub.len() <= HEAD + TAIL + 1 {
