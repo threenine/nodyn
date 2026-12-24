@@ -164,11 +164,20 @@ async fn talk(stream: TcpStream, script: Script, log: &Log) {
 
 type Updates = Pin<Box<dyn Stream<Item = Update> + Send>>;
 
-/// Starts reading, and returns the handle from the first update.
+/// Starts reading with nothing saved, and returns the handle from the first update.
 async fn start(keys: &Keys, sign_in_relays: &[&str]) -> (Updates, Reader) {
+    start_with(keys, sign_in_relays, &in_memory()).await
+}
+
+/// Starts reading with what is saved in `accounts`.
+async fn start_with(
+    keys: &Keys,
+    sign_in_relays: &[&str],
+    accounts: &Accounts,
+) -> (Updates, Reader) {
     let settings =
         ReaderSettings::new(&keys.public_key().to_hex(), sign_in_relays.iter().copied()).unwrap();
-    let mut updates: Updates = Box::pin(read(settings, TIMEOUTS));
+    let mut updates: Updates = Box::pin(read(settings, accounts.clone(), TIMEOUTS));
     let Update::Started(reader) = next(&mut updates).await else {
         panic!("the first update must be the handle");
     };
@@ -195,10 +204,7 @@ async fn relays(updates: &mut Updates) -> Result<Vec<(String, RelayRole)>, Unava
                 .map(|s| (s.address.to_string(), s.role))
                 .collect())
         }
-        Update::Unavailable(reason) => {
-            assert!(updates.next().await.is_none(), "nothing may follow this");
-            Err(reason)
-        }
+        Update::Unavailable(reason) => Err(reason),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -206,8 +212,13 @@ async fn relays(updates: &mut Updates) -> Result<Vec<(String, RelayRole)>, Unava
 /// Everything reported about one request.
 #[derive(Default)]
 struct Answer {
+    /// From the store, if that was reported.
+    saved: Option<Vec<Event>>,
+    /// From relays.
     events: Vec<Event>,
     relays: Vec<(String, Result<u64, RelayFailure>)>,
+    oldest: Vec<Option<u64>>,
+    deleted: Vec<String>,
     /// The last state reported for each relay that changed.
     states: Vec<RelayState>,
     first_event: Option<Instant>,
@@ -231,6 +242,11 @@ async fn finish(updates: &mut Updates, id: RequestId) -> Answer {
     let mut answer = Answer::default();
     loop {
         match next(updates).await {
+            Update::Saved { request, events } if request == id => {
+                assert!(answer.saved.is_none() && answer.events.is_empty());
+                answer.saved = Some(events);
+            }
+            Update::Deleted(ids) => answer.deleted.extend(ids),
             Update::Event { request, event } if request == id => {
                 answer.first_event.get_or_insert_with(Instant::now);
                 answer.events.push(*event);
@@ -239,7 +255,11 @@ async fn finish(updates: &mut Updates, id: RequestId) -> Answer {
                 request,
                 relay,
                 result,
-            } if request == id => answer.relays.push((relay.to_string(), result)),
+                oldest,
+            } if request == id => {
+                answer.relays.push((relay.to_string(), result));
+                answer.oldest.push(oldest);
+            }
             Update::Relay(state) => {
                 answer.states.retain(|s| s.address != state.address);
                 answer.states.push(state);
@@ -295,6 +315,11 @@ fn notes(about: About) -> Request {
 async fn sign_in_relay(keys: &Keys, relays: &[(&TestRelay, &str)]) -> TestRelay {
     let relays: Vec<_> = relays.iter().map(|(r, m)| (r.url.as_str(), *m)).collect();
     TestRelay::start(Script::Answer(vec![list(keys, &relays)])).await
+}
+
+/// Accounts with no folder, so nothing outlives the reader.
+fn in_memory() -> Accounts {
+    Accounts::none()
 }
 
 /// An address nothing listens on.
@@ -373,8 +398,14 @@ async fn no_list_is_not_the_same_as_no_answer() {
     let offline = offline().await;
 
     let (mut updates, reader) = start(&keys, &[&empty.url, &silent.url, &offline]).await;
+    // Asked before it is known that there is no list.
+    let early = reader.request(notes(About::FromUser)).unwrap();
+    assert!(matches!(next(&mut updates).await, Update::Saved { .. }));
     assert_eq!(relays(&mut updates).await, Err(Unavailable::NoRelayList));
-    assert_eq!(reader.request(notes(About::FromUser)), None);
+    let late = reader.request(notes(About::FromUser)).unwrap();
+    for id in [early, late] {
+        assert!(finish(&mut updates, id).await.relays.is_empty());
+    }
 
     let all = [&silent.url, &refusing.url, &hanging.url, offline.as_str()];
     let (mut updates, _) = start(&keys, &all).await;
@@ -544,11 +575,13 @@ async fn duplicates_are_sent_once_but_counted_for_each_relay() {
     let sign_in = sign_in_relay(&keys, &[(&first, ""), (&second, "")]).await;
     let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
 
-    // The same again for a second request: it is a new question, so it gets a full answer.
+    // The second request is a new question, so it gets a full answer: from the store.
     for results in [1, 2] {
         let id = reader.request(notes(About::FromUser)).unwrap();
         let answer = finish(&mut updates, id).await;
-        let mut ids: Vec<_> = answer.events.iter().map(|e| e.id.clone()).collect();
+        let (saved, new) = (answer.saved.as_ref().unwrap(), &answer.events);
+        assert!(saved.is_empty() || new.is_empty());
+        let mut ids: Vec<_> = saved.iter().chain(new).map(|e| e.id.clone()).collect();
         ids.sort();
         let mut expected = vec![shared.id.to_hex(), extra.id.to_hex()];
         expected.sort();
@@ -613,7 +646,7 @@ async fn stopping_while_reading_closes_every_connection() {
     let sign_in = sign_in_relay(&keys, &listed).await;
     let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
     relays(&mut updates).await.unwrap();
-    let _ = reader.request(notes(About::FromUser));
+    let _id = reader.request(notes(About::FromUser));
     eventually("a request in progress", || silent.filters().len() == 1).await;
     eventually("all connected", || {
         good.open() + silent.open() + hanging.open() == 3
@@ -631,4 +664,229 @@ async fn stopping_while_reading_closes_every_connection() {
         reader.request(notes(About::FromUser)).is_none()
     })
     .await;
+}
+
+fn at(keys: &Keys, kind: Kind, time: u64, content: &str) -> NostrEvent {
+    EventBuilder::new(kind, content)
+        .custom_created_at(Timestamp::from_secs(time))
+        .finalize(keys)
+        .unwrap()
+}
+
+fn own(kinds: &[u16]) -> Request {
+    Request {
+        kinds: kinds.to_vec(),
+        ..notes(About::FromUser)
+    }
+}
+
+#[tokio::test]
+async fn what_was_read_is_there_after_a_restart_without_a_network() {
+    let keys = Keys::generate();
+    let folder = tempfile::tempdir().unwrap();
+    let accounts = Accounts::at(folder.path());
+    let events = [
+        at(&keys, Kind::TextNote, 50, "newest"),
+        at(&keys, Kind::Metadata, 40, "{}"),
+        at(&keys, Kind::ContactList, 30, ""),
+        at(&keys, Kind::TextNote, 20, "oldest"),
+    ];
+    let expected = events.clone().map(Event::from_nostr);
+    let relay = TestRelay::start(Script::Answer(events.to_vec())).await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "")]).await;
+    let (relay_url, sign_in_url) = (relay.url.clone(), sign_in.url.clone());
+
+    let (mut updates, reader) = start_with(&keys, &[&sign_in_url], &accounts).await;
+    let id = reader.request(own(&[0, 1, 3])).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(vec![]));
+    assert_eq!(answer.events, expected);
+    assert_eq!(answer.oldest, [Some(20)]);
+
+    drop((updates, reader, relay, sign_in));
+
+    let (mut updates, reader) = start_with(&keys, &[&sign_in_url], &accounts).await;
+    assert_eq!(
+        relays(&mut updates).await,
+        Ok(vec![(relay_url.clone(), RelayRole::Both)])
+    );
+    let id = reader.request(own(&[0, 1, 3])).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(expected.to_vec()));
+    assert!(answer.events.is_empty());
+    assert_eq!(answer.relays, [(relay_url, Err(RelayFailure::Unreachable))]);
+}
+
+#[tokio::test]
+async fn saved_events_come_first_and_are_not_repeated() {
+    let keys = Keys::generate();
+    let folder = tempfile::tempdir().unwrap();
+    let accounts = Accounts::at(folder.path());
+    let (old, new) = (
+        at(&keys, Kind::TextNote, 10, "old"),
+        at(&keys, Kind::TextNote, 20, "new"),
+    );
+    let first = TestRelay::start(Script::Answer(vec![old.clone()])).await;
+    let sign_in = sign_in_relay(&keys, &[(&first, "")]).await;
+    let (mut updates, reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    finish(&mut updates, id).await;
+    drop(updates);
+
+    let second = TestRelay::start(Script::Answer(vec![new.clone(), old.clone()])).await;
+    // A newer list than the saved one.
+    let list = EventBuilder::new(Kind::RelayList, "")
+        .tag(Tag::parse(["r", second.url.as_str()]).unwrap())
+        .custom_created_at(Timestamp::now() + Duration::from_secs(5))
+        .finalize(&keys)
+        .unwrap();
+    let sign_in = TestRelay::start(Script::Answer(vec![list])).await;
+    let (mut updates, reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+    // The saved list is used at once, then replaced.
+    for relay in [&first, &second] {
+        let listed = loop {
+            if let Update::Relays(states) = next(&mut updates).await {
+                break states;
+            }
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].address.as_str(), relay.url);
+    }
+    eventually("the old relay disconnected", || first.open() == 0).await;
+
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(vec![Event::from_nostr(old)]));
+    assert_eq!(answer.events, [Event::from_nostr(new)]);
+    assert_eq!(answer.relays, [(second.url.clone(), Ok(2))]);
+    drop(updates);
+
+    // The newer list was saved.
+    drop(sign_in);
+    let (mut updates, _reader) = start_with(&keys, &[], &accounts).await;
+    assert_eq!(
+        relays(&mut updates).await,
+        Ok(vec![(second.url.clone(), RelayRole::Both)])
+    );
+}
+
+#[tokio::test]
+async fn a_listed_relay_can_have_the_newer_list() {
+    let keys = Keys::generate();
+    let folder = tempfile::tempdir().unwrap();
+    let accounts = Accounts::at(folder.path());
+    let target = TestRelay::start(Script::Answer(vec![])).await;
+    let newer = EventBuilder::new(Kind::RelayList, "")
+        .tag(Tag::parse(["r", target.url.as_str()]).unwrap())
+        .custom_created_at(Timestamp::now() + Duration::from_secs(5))
+        .finalize(&keys)
+        .unwrap();
+    let listed = TestRelay::start(Script::Answer(vec![newer])).await;
+    let sign_in = sign_in_relay(&keys, &[(&listed, "")]).await;
+    let (mut updates, _reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+    relays(&mut updates).await.unwrap();
+    drop(updates);
+
+    // Offline sign-in relays do not matter once a list is saved.
+    let (mut updates, reader) = start_with(&keys, &[&offline().await], &accounts).await;
+    assert_eq!(relays(&mut updates).await.unwrap()[0].0, listed.url);
+    // Too slow to finish before the switch, or not: either way it finishes once.
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let mut finished = 0;
+    loop {
+        match next(&mut updates).await {
+            Update::Finished(done) if done == id => finished += 1,
+            Update::Relays(states) => {
+                assert_eq!(states[0].address.as_str(), target.url);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(finished, 1);
+}
+
+#[tokio::test]
+async fn a_newer_list_without_relays_stops_reading_but_not_the_store() {
+    let keys = Keys::generate();
+    let folder = tempfile::tempdir().unwrap();
+    let accounts = Accounts::at(folder.path());
+    let saved = at(&keys, Kind::TextNote, 10, "saved");
+    let relay = TestRelay::start(Script::Answer(vec![saved.clone()])).await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "")]).await;
+    let (mut updates, reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    finish(&mut updates, id).await;
+    drop(updates);
+
+    let empty = EventBuilder::new(Kind::RelayList, "")
+        .custom_created_at(Timestamp::now() + Duration::from_secs(5))
+        .finalize(&keys)
+        .unwrap();
+    let sign_in = TestRelay::start(Script::Answer(vec![empty])).await;
+    let (mut updates, reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+    relays(&mut updates).await.unwrap();
+    let reason = loop {
+        if let Update::Unavailable(reason) = next(&mut updates).await {
+            break reason;
+        }
+    };
+    assert_eq!(reason, Unavailable::NoUsableRelays);
+    eventually("disconnected", || relay.open() == 0).await;
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(vec![Event::from_nostr(saved)]));
+    assert!(answer.relays.is_empty());
+}
+
+#[tokio::test]
+async fn a_deleted_note_is_taken_away_and_stays_away() {
+    let keys = Keys::generate();
+    let deleted = at(&keys, Kind::TextNote, 10, "oops");
+    let deletion = EventBuilder::new(Kind::EventDeletion, "")
+        .tag(Tag::event(deleted.id))
+        .finalize(&keys)
+        .unwrap();
+    // The relay still has the note, and sends it before and after the deletion.
+    let events = vec![deleted.clone(), deletion, deleted.clone()];
+    let relay = TestRelay::start(Script::Answer(events)).await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "")]).await;
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+    let id = reader.request(own(&[1, 5])).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.deleted, [deleted.id.to_hex()]);
+
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(vec![]));
+    assert!(answer.events.is_empty());
+}
+
+#[tokio::test]
+async fn an_account_can_be_deleted_while_saving_and_used_again() {
+    let keys = Keys::generate();
+    let folder = tempfile::tempdir().unwrap();
+    let accounts = Accounts::at(folder.path());
+    let events: Vec<_> = (1..=400)
+        .map(|time| at(&keys, Kind::TextNote, time, "note"))
+        .collect();
+    let relay = TestRelay::start(Script::Answer(events)).await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "")]).await;
+    for _ in 0..3 {
+        let (mut updates, reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+        let id = reader.request(notes(About::FromUser)).unwrap();
+        // Until the first is saved, with many still to come.
+        loop {
+            match next(&mut updates).await {
+                Update::Event { .. } => break,
+                Update::Saved { request, events } => {
+                    assert_eq!((request, events.len()), (id, 0));
+                }
+                _ => {}
+            }
+        }
+        drop((updates, reader));
+        accounts.remove_all_except(None).await.unwrap();
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
 }

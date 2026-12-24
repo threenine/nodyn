@@ -1,0 +1,243 @@
+//! Saves what relays return, and sends the app its updates in order.
+//!
+//! One task does this, apart from the relay tasks. A relay task that waited for the disk
+//! could miss messages from the SDK.
+
+use std::collections::{HashMap, HashSet};
+
+use nostr::prelude::{Event as NostrEvent, EventId, Filter, PublicKey};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
+
+use super::{Event, RelayFailure, RelayState, RequestId, Unavailable, Update};
+use crate::store::{Accounts, Database, Saved};
+
+/// Something for the recorder to save or pass on.
+pub(super) enum Record {
+    /// This many relays have been asked. Sent before any of their answers.
+    Asked { id: RequestId, relays: usize },
+    /// A relay returned this event.
+    Event {
+        id: RequestId,
+        event: Box<NostrEvent>,
+    },
+    /// A relay's connection changed.
+    Relay(RelayState),
+    /// A relay has finished. `state` is its state after that.
+    Answered {
+        id: RequestId,
+        state: RelayState,
+        result: Result<u64, RelayFailure>,
+        oldest: Option<u64>,
+    },
+    /// A newer relay list to save.
+    RelayList(Box<NostrEvent>),
+    /// Reading starts on these relays. Relays asked before now will not answer.
+    Relays(Vec<RelayState>),
+    /// Nothing can be read from relays. Relays asked before now will not answer.
+    Unavailable(Unavailable),
+}
+
+/// The way to the recorder. It stops when every clone of `records` is gone.
+pub(super) struct Recorder {
+    /// Requests to answer from the store. Handled before any waiting records, so saving a
+    /// long answer does not hold them up.
+    begins: UnboundedSender<(RequestId, Filter)>,
+    pub records: UnboundedSender<Record>,
+}
+
+impl Recorder {
+    /// Starts the recorder, and returns it with the user's saved relay list.
+    pub async fn start(
+        accounts: Accounts,
+        user: PublicKey,
+        updates: UnboundedSender<Update>,
+    ) -> (Self, Option<NostrEvent>) {
+        let (begins, begins_receiver) = mpsc::unbounded_channel();
+        let (records, records_receiver) = mpsc::unbounded_channel();
+        let (list_sender, list) = oneshot::channel();
+        // Not aborted with the reader. It ends by itself after the step it is on, so the
+        // database is never deleted while SQLite is still using it.
+        tokio::spawn(async move {
+            let mut database = Database::open(&accounts, user).await;
+            let _ = list_sender.send(database.relay_list().await);
+            let mut recording = Recording {
+                database,
+                updates,
+                requests: HashMap::new(),
+            };
+            recording.run(begins_receiver, records_receiver).await;
+        });
+        (Self { begins, records }, list.await.unwrap_or_default())
+    }
+
+    /// Answers a request from the store. Relays are asked separately.
+    pub fn begin(&self, id: RequestId, filter: Filter) {
+        // Sending fails only once the app has stopped reading.
+        let _ = self.begins.send((id, filter));
+    }
+
+    pub fn record(&self, record: Record) {
+        let _ = self.records.send(record);
+    }
+}
+
+/// A request that has not finished.
+#[derive(Default)]
+struct InProgress {
+    /// Events the app already has for this request.
+    sent: HashSet<EventId>,
+    /// Relays that have not finished. `None` until they have been asked.
+    unfinished: Option<usize>,
+}
+
+struct Recording {
+    database: Database,
+    updates: UnboundedSender<Update>,
+    requests: HashMap<RequestId, InProgress>,
+}
+
+impl Recording {
+    async fn run(
+        &mut self,
+        mut begins: UnboundedReceiver<(RequestId, Filter)>,
+        mut records: UnboundedReceiver<Record>,
+    ) {
+        loop {
+            let record = tokio::select! {
+                biased;
+                // The app has stopped reading. What is still waiting can be fetched again.
+                () = self.updates.closed() => return,
+                Some((id, filter)) = begins.recv() => {
+                    self.begin(id, filter).await;
+                    continue;
+                }
+                record = records.recv() => record,
+            };
+            let Some(record) = record else { return };
+            // A request may have begun just after the check above, and its records must
+            // come after it.
+            while let Ok((id, filter)) = begins.try_recv() {
+                self.begin(id, filter).await;
+            }
+            self.handle(record).await;
+        }
+    }
+
+    fn send(&self, update: Update) {
+        // Fails only once the app has stopped reading, which ends `run`.
+        let _ = self.updates.send(update);
+    }
+
+    async fn begin(&mut self, request: RequestId, filter: Filter) {
+        let events = self.database.find(filter).await;
+        let in_progress = InProgress {
+            sent: events.iter().map(|event| event.id).collect(),
+            unfinished: None,
+        };
+        self.requests.insert(request, in_progress);
+        self.send(Update::Saved {
+            request,
+            events: events.into_iter().map(Event::from_nostr).collect(),
+        });
+    }
+
+    async fn handle(&mut self, record: Record) {
+        match record {
+            Record::Asked { id, relays } => {
+                if let Some(request) = self.requests.get_mut(&id) {
+                    request.unfinished = Some(relays);
+                }
+                self.finish_if_done(id);
+            }
+            Record::Event { id, event } => self.event(id, *event).await,
+            Record::Relay(state) => self.send(Update::Relay(state)),
+            Record::Answered {
+                id,
+                state,
+                result,
+                oldest,
+            } => {
+                let relay = state.address.clone();
+                self.send(Update::Relay(state));
+                let Some(request) = self.requests.get_mut(&id) else {
+                    return;
+                };
+                request.unfinished = request.unfinished.map(|n| n.saturating_sub(1));
+                self.send(Update::Answered {
+                    request: id,
+                    relay,
+                    result,
+                    oldest,
+                });
+                self.finish_if_done(id);
+            }
+            Record::RelayList(list) => {
+                self.save(&list).await;
+            }
+            Record::Relays(states) => {
+                self.finish_asked();
+                self.send(Update::Relays(states));
+            }
+            Record::Unavailable(reason) => {
+                self.finish_asked();
+                self.send(Update::Unavailable(reason));
+            }
+        }
+    }
+
+    async fn event(&mut self, id: RequestId, event: NostrEvent) {
+        // Another relay may have returned it, or it was in the store.
+        let known = |r: &InProgress| r.sent.contains(&event.id);
+        if self.requests.get(&id).is_none_or(known) || !self.save(&event).await {
+            return;
+        }
+        if let Some(request) = self.requests.get_mut(&id) {
+            request.sent.insert(event.id);
+        }
+        self.send(Update::Event {
+            request: id,
+            event: Box::new(Event::from_nostr(event)),
+        });
+    }
+
+    /// Saves an event if it is one Nodyn keeps. False if it should not be shown.
+    async fn save(&mut self, event: &NostrEvent) -> bool {
+        match self.database.save(event).await {
+            Saved::Kept { deleted } => {
+                if !deleted.is_empty() {
+                    self.send(Update::Deleted(
+                        deleted.iter().map(EventId::to_hex).collect(),
+                    ));
+                }
+                true
+            }
+            Saved::NotKept => true,
+            Saved::Outdated => false,
+        }
+    }
+
+    fn finish_if_done(&mut self, id: RequestId) {
+        if self
+            .requests
+            .get(&id)
+            .is_some_and(|request| request.unfinished == Some(0))
+        {
+            self.requests.remove(&id);
+            self.send(Update::Finished(id));
+        }
+    }
+
+    /// Finishes every request whose relays are no longer being read.
+    fn finish_asked(&mut self) {
+        let mut asked: Vec<RequestId> = self
+            .requests
+            .extract_if(|_, request| request.unfinished.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        asked.sort_unstable();
+        for id in asked {
+            self.send(Update::Finished(id));
+        }
+    }
+}
