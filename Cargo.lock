@@ -760,6 +760,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "btreecap"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6160c957d8aa33d0a8ba1dbab98e3cb57023ad9374c501441e88559f99e6c4c9"
+
+[[package]]
 name = "build_helpers"
 version = "0.14.0"
 source = "git+https://github.com/pop-os/libcosmic?rev=2307d94f5d415b4488c642bc110e1b8e86a584af#2307d94f5d415b4488c642bc110e1b8e86a584af"
@@ -3879,13 +3885,16 @@ name = "nodyn-core"
 version = "0.1.0"
 dependencies = [
  "cosmic-config 1.0.0 (git+https://github.com/pop-os/libcosmic?rev=2307d94f5d415b4488c642bc110e1b8e86a584af)",
+ "futures",
  "nostr",
  "nostr-connect",
+ "nostr-sdk",
  "oo7",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -3950,6 +3959,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nostr-memory"
+version = "0.45.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5a9091e50b0ebcf8d9bd8ded23665d0434aa0eeb22b8464fc882ac124dbe5bf"
+dependencies = [
+ "btreecap",
+ "nostr",
+ "nostr-database",
+ "tokio",
+]
+
+[[package]]
 name = "nostr-sdk"
 version = "0.45.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3964,6 +3985,7 @@ dependencies = [
  "nostr",
  "nostr-database",
  "nostr-gossip",
+ "nostr-memory",
  "opaquerr",
  "rand 0.10.4",
  "tokio",

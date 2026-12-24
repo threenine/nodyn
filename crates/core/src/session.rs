@@ -39,6 +39,20 @@ impl Session {
             .ok()
             .and_then(|pk| pk.to_bech32().ok())
     }
+
+    /// What the relay reader needs from this session: the user's public key and the
+    /// sign-in relays. The client key and the bunker URI stay here.
+    ///
+    /// `None` if the saved session is unreadable.
+    #[cfg(feature = "reader")]
+    #[must_use]
+    pub fn reader_settings(&self) -> Option<crate::reader::ReaderSettings> {
+        let uri = nostr::nips::nip46::NostrConnectUri::parse(&self.bunker_uri).ok()?;
+        crate::reader::ReaderSettings::new(
+            &self.user_public_key,
+            uri.relays().iter().map(nostr::prelude::RelayUrl::as_str),
+        )
+    }
 }
 
 // Never print the client key or the bunker URI, so a session cannot reach logs.
@@ -178,6 +192,32 @@ mod tests {
         assert!(!printed.contains("6b911fd3"));
         assert!(!printed.contains("bunker://"));
         assert!(printed.contains("<redacted>"));
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn reader_gets_only_the_public_key_and_sign_in_relays() {
+        let settings = sample().reader_settings().unwrap();
+        assert_eq!(settings.public_key(), sample().user_public_key);
+        let relays: Vec<_> = settings
+            .sign_in_relays()
+            .iter()
+            .map(crate::reader::RelayAddress::as_str)
+            .collect();
+        assert_eq!(relays, ["wss://relay.example"]);
+
+        let printed = format!("{settings:?}");
+        assert!(!printed.contains("6b911fd3"), "{printed}");
+        assert!(!printed.contains("bunker"), "{printed}");
+        assert!(!printed.contains("79dff8f8"), "{printed}");
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn unreadable_session_has_no_reader_settings() {
+        let mut session = sample();
+        session.bunker_uri = "not a link".into();
+        assert_eq!(session.reader_settings(), None);
     }
 
     #[test]

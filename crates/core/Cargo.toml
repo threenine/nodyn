@@ -13,22 +13,31 @@ default = []
 # NIP-46 remote signing and the keyring session store. The app enables this; the
 # applet does not, so it never links nostr-sdk or talks to a signer.
 signer = ["dep:nostr", "dep:nostr-connect", "dep:oo7", "dep:serde_json", "dep:tokio"]
+# Reading from the user's relays. Separate from `signer`, because it needs only the
+# public key. The app enables this; the applet does not.
+reader = ["dep:futures", "dep:nostr", "dep:nostr-sdk", "dep:tokio"]
 
 [dependencies]
 cosmic-config.workspace = true
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+futures = { version = "0.3", optional = true }
 
 # nostr-connect is alpha and its API breaks between minor versions: pin exactly and
 # keep it behind the types in `signer`.
 nostr = { version = "0.45.10", optional = true }
 nostr-connect = { version = "=0.45.4", optional = true }
+# Pinned exactly for the same reason, and kept behind the types in `reader`.
+nostr-sdk = { version = "=0.45.7", optional = true }
 oo7 = { version = "0.7.3", optional = true, default-features = false, features = ["tokio", "native_crypto"] }
 serde_json = { version = "1", optional = true }
-tokio = { version = "1", optional = true, features = ["sync", "time"] }
+tokio = { version = "1", optional = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+# `local-relay` is for tests only.
+nostr-sdk = { version = "=0.45.7", features = ["local-relay"] }
+tokio = { version = "1", features = ["macros", "net", "rt"] }
+tokio-tungstenite = "0.28"
 
 [lints]
 workspace = true

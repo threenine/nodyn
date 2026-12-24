@@ -1,0 +1,634 @@
+//! Tests against relays on this computer.
+//!
+//! Most use [`TestRelay`], which can misbehave and records who connected and what they
+//! asked. The SDK's own relay checks that Nodyn works with a real one.
+
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::{SinkExt, Stream, StreamExt};
+use nostr::prelude::{
+    ClientMessage, Event as NostrEvent, EventBuilder, Filter, FinalizeEvent, Keys, Kind,
+    RelayMessage, Tag, Timestamp,
+};
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, timeout};
+use tokio_tungstenite::tungstenite::Message;
+
+use super::client::{Timeouts, read};
+use super::*;
+
+/// How long a test waits for something that should happen.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Short, but well above what a local relay needs.
+const TIMEOUTS: Timeouts = Timeouts {
+    lookup: Duration::from_millis(1500),
+    connect: Duration::from_secs(1),
+    answer: Duration::from_secs(1),
+};
+
+/// What a [`TestRelay`] does with each request.
+#[derive(Clone)]
+enum Script {
+    /// Sends every one of these events, whether or not it matches, then finishes.
+    Answer(Vec<NostrEvent>),
+    /// Never answers.
+    Silent,
+    /// Closes the subscription with this message.
+    Refuse(&'static str),
+    /// Sends these events, then drops the connection.
+    Drop(Vec<NostrEvent>),
+    /// Accepts the TCP connection but never completes the WebSocket handshake.
+    NoHandshake,
+}
+
+#[derive(Default)]
+struct Log {
+    connections: AtomicUsize,
+    open: AtomicUsize,
+    filters: Mutex<Vec<Filter>>,
+}
+
+struct TestRelay {
+    url: String,
+    log: Arc<Log>,
+    _tasks: JoinSet<()>,
+}
+
+impl TestRelay {
+    async fn start(script: Script) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Log::default());
+        let mut tasks = JoinSet::new();
+        tasks.spawn({
+            let log = log.clone();
+            async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    log.connections.fetch_add(1, Ordering::SeqCst);
+                    log.open.fetch_add(1, Ordering::SeqCst);
+                    let (script, log) = (script.clone(), log.clone());
+                    connections.spawn(async move {
+                        talk(stream, script, &log).await;
+                        log.open.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            }
+        });
+        Self {
+            url,
+            log,
+            _tasks: tasks,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.log.connections.load(Ordering::SeqCst)
+    }
+
+    fn open(&self) -> usize {
+        self.log.open.load(Ordering::SeqCst)
+    }
+
+    /// The filters it was sent, leaving out relay list lookups.
+    fn filters(&self) -> Vec<Filter> {
+        let mut filters = self.log.filters.lock().unwrap().clone();
+        filters.retain(|f| f.kinds != Some([Kind::RelayList].into()));
+        filters
+    }
+}
+
+/// Runs one connection until either side closes it.
+async fn talk(stream: TcpStream, script: Script, log: &Log) {
+    if matches!(script, Script::NoHandshake) {
+        // Reading ends when the client gives up.
+        let mut buffer = [0; 1024];
+        loop {
+            stream.readable().await.unwrap();
+            match stream.try_read(&mut buffer) {
+                Ok(0) => return,
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return,
+                _ => {}
+            }
+        }
+    }
+    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+    while let Some(Ok(message)) = socket.next().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let Ok(ClientMessage::Req {
+            subscription_id,
+            filters,
+        }) = ClientMessage::from_json(text.as_str())
+        else {
+            continue;
+        };
+        log.filters
+            .lock()
+            .unwrap()
+            .extend(filters.into_iter().map(std::borrow::Cow::into_owned));
+        let id = subscription_id.into_owned();
+        let mut replies = Vec::new();
+        match &script {
+            Script::Answer(events) | Script::Drop(events) => {
+                for event in events {
+                    replies.push(RelayMessage::event(id.clone(), event.clone()));
+                }
+                if matches!(script, Script::Answer(_)) {
+                    replies.push(RelayMessage::eose(id));
+                }
+            }
+            Script::Refuse(message) => replies.push(RelayMessage::closed(id, *message)),
+            Script::Silent | Script::NoHandshake => {}
+        }
+        for reply in replies {
+            if socket.send(Message::text(reply.as_json())).await.is_err() {
+                return;
+            }
+        }
+        if matches!(script, Script::Drop(_)) {
+            return;
+        }
+    }
+}
+
+type Updates = Pin<Box<dyn Stream<Item = Update> + Send>>;
+
+/// Starts reading, and returns the handle from the first update.
+async fn start(keys: &Keys, sign_in_relays: &[&str]) -> (Updates, Reader) {
+    let settings =
+        ReaderSettings::new(&keys.public_key().to_hex(), sign_in_relays.iter().copied()).unwrap();
+    let mut updates: Updates = Box::pin(read(settings, TIMEOUTS));
+    let Update::Started(reader) = next(&mut updates).await else {
+        panic!("the first update must be the handle");
+    };
+    (updates, reader)
+}
+
+async fn next(updates: &mut Updates) -> Update {
+    timeout(PATIENCE, updates.next())
+        .await
+        .expect("no update in time")
+        .expect("the reader stopped")
+}
+
+/// Waits for the lookup to end.
+async fn relays(updates: &mut Updates) -> Result<Vec<(String, RelayRole)>, Unavailable> {
+    match next(updates).await {
+        Update::Relays(states) => {
+            for state in &states {
+                assert_eq!(state.connection, Connection::Connecting);
+                assert_eq!((state.results, &state.failure), (0, &None));
+            }
+            Ok(states
+                .into_iter()
+                .map(|s| (s.address.to_string(), s.role))
+                .collect())
+        }
+        Update::Unavailable(reason) => {
+            assert!(updates.next().await.is_none(), "nothing may follow this");
+            Err(reason)
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Everything reported about one request.
+#[derive(Default)]
+struct Answer {
+    events: Vec<Event>,
+    relays: Vec<(String, Result<u64, RelayFailure>)>,
+    /// The last state reported for each relay that changed.
+    states: Vec<RelayState>,
+    first_event: Option<Instant>,
+}
+
+impl Answer {
+    fn from(&self, relay: &TestRelay) -> &Result<u64, RelayFailure> {
+        &self.relays.iter().find(|(r, _)| *r == relay.url).unwrap().1
+    }
+
+    fn state(&self, relay: &TestRelay) -> &RelayState {
+        self.states
+            .iter()
+            .find(|s| s.address.as_str() == relay.url)
+            .unwrap()
+    }
+}
+
+/// Collects updates until `id` is finished.
+async fn finish(updates: &mut Updates, id: RequestId) -> Answer {
+    let mut answer = Answer::default();
+    loop {
+        match next(updates).await {
+            Update::Event { request, event } if request == id => {
+                answer.first_event.get_or_insert_with(Instant::now);
+                answer.events.push(*event);
+            }
+            Update::Answered {
+                request,
+                relay,
+                result,
+            } if request == id => answer.relays.push((relay.to_string(), result)),
+            Update::Relay(state) => {
+                answer.states.retain(|s| s.address != state.address);
+                answer.states.push(state);
+            }
+            Update::Finished(request) if request == id => return answer,
+            _ => {}
+        }
+    }
+}
+
+async fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !condition() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn list(keys: &Keys, relays: &[(&str, &str)]) -> NostrEvent {
+    EventBuilder::new(Kind::RelayList, "")
+        .tags(
+            relays
+                .iter()
+                .map(|(url, marker)| Tag::parse(["r", *url, *marker]).unwrap()),
+        )
+        .finalize(keys)
+        .unwrap()
+}
+
+fn note(keys: &Keys, text: &str) -> NostrEvent {
+    EventBuilder::new(Kind::TextNote, text)
+        .finalize(keys)
+        .unwrap()
+}
+
+fn mention(author: &Keys, user: &Keys) -> NostrEvent {
+    EventBuilder::new(Kind::TextNote, "hello")
+        .tag(Tag::public_key(user.public_key()))
+        .finalize(author)
+        .unwrap()
+}
+
+fn notes(about: About) -> Request {
+    Request {
+        about,
+        kinds: vec![1],
+        limit: 50,
+        until: None,
+    }
+}
+
+/// A sign-in relay holding a list of `relays`.
+async fn sign_in_relay(keys: &Keys, relays: &[(&TestRelay, &str)]) -> TestRelay {
+    let relays: Vec<_> = relays.iter().map(|(r, m)| (r.url.as_str(), *m)).collect();
+    TestRelay::start(Script::Answer(vec![list(keys, &relays)])).await
+}
+
+/// An address nothing listens on.
+async fn offline() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("ws://{}", listener.local_addr().unwrap())
+}
+
+#[tokio::test]
+async fn reads_only_from_the_listed_relays() {
+    let keys = Keys::generate();
+    let listed = TestRelay::start(Script::Answer(vec![])).await;
+    let unlisted = TestRelay::start(Script::Answer(vec![])).await;
+    // An older list, which must not be used.
+    let old = EventBuilder::new(Kind::RelayList, "")
+        .tag(Tag::parse(["r", unlisted.url.as_str()]).unwrap())
+        .custom_created_at(Timestamp::from_secs(1))
+        .finalize(&keys)
+        .unwrap();
+    let stale = TestRelay::start(Script::Answer(vec![old])).await;
+    let current = sign_in_relay(&keys, &[(&listed, "write")]).await;
+
+    let (mut updates, reader) = start(&keys, &[&stale.url, &current.url]).await;
+    assert_eq!(
+        relays(&mut updates).await,
+        Ok(vec![(listed.url.clone(), RelayRole::Write)])
+    );
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    finish(&mut updates, id).await;
+
+    assert_eq!(listed.open(), 1);
+    assert_eq!(unlisted.connections(), 0);
+    // The sign-in relays were used once and are not kept.
+    eventually("sign-in relays disconnected", || {
+        stale.open() + current.open() == 0
+    })
+    .await;
+    assert_eq!((stale.connections(), current.connections()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_sign_in_relay_in_the_list_is_kept() {
+    let keys = Keys::generate();
+    // The SDK's relay, because its address must be known before its list is written.
+    let relay = LocalRelay::new();
+    relay.run().await.unwrap();
+    let url = relay.url().await.to_string();
+    relay.add_event(list(&keys, &[(&url, "")])).await.unwrap();
+    let own = note(&keys, "mine");
+    let other = Keys::generate();
+    let tagged = mention(&other, &keys);
+    for event in [own.clone(), tagged.clone(), note(&other, "unrelated")] {
+        relay.add_event(event).await.unwrap();
+    }
+
+    let (mut updates, reader) = start(&keys, &[&url]).await;
+    assert_eq!(
+        relays(&mut updates).await,
+        Ok(vec![(url.trim_end_matches('/').into(), RelayRole::Both)])
+    );
+    for (about, expected) in [(About::FromUser, own), (About::MentioningUser, tagged)] {
+        let id = reader.request(notes(about)).unwrap();
+        let answer = finish(&mut updates, id).await;
+        assert_eq!(answer.events, [Event::from_nostr(expected)]);
+        assert_eq!(answer.relays[0].1, Ok(1));
+    }
+}
+
+#[tokio::test]
+async fn no_list_is_not_the_same_as_no_answer() {
+    let keys = Keys::generate();
+    let empty = TestRelay::start(Script::Answer(vec![])).await;
+    let silent = TestRelay::start(Script::Silent).await;
+    let refusing = TestRelay::start(Script::Refuse("blocked: signing only")).await;
+    let hanging = TestRelay::start(Script::NoHandshake).await;
+    let offline = offline().await;
+
+    let (mut updates, reader) = start(&keys, &[&empty.url, &silent.url, &offline]).await;
+    assert_eq!(relays(&mut updates).await, Err(Unavailable::NoRelayList));
+    assert_eq!(reader.request(notes(About::FromUser)), None);
+
+    let all = [&silent.url, &refusing.url, &hanging.url, offline.as_str()];
+    let (mut updates, _) = start(&keys, &all).await;
+    assert_eq!(
+        relays(&mut updates).await,
+        Err(Unavailable::SignInRelaysUnreachable)
+    );
+
+    let (mut updates, _) = start(&keys, &[]).await;
+    assert_eq!(
+        relays(&mut updates).await,
+        Err(Unavailable::SignInRelaysUnreachable)
+    );
+}
+
+#[tokio::test]
+async fn a_list_without_usable_relays_is_reported() {
+    let keys = Keys::generate();
+    let events = vec![list(&keys, &[("https://not-a-relay.example", "read")])];
+    let relay = TestRelay::start(Script::Answer(events)).await;
+    let (mut updates, _) = start(&keys, &[&relay.url]).await;
+    assert_eq!(relays(&mut updates).await, Err(Unavailable::NoUsableRelays));
+}
+
+#[tokio::test]
+async fn someone_elses_or_a_forged_list_is_not_used() {
+    let keys = Keys::generate();
+    let theirs = list(&Keys::generate(), &[("wss://a.example", "")]);
+    let mut forged = list(&keys, &[("wss://b.example", "")]);
+    forged.sig = theirs.sig;
+    let relay = TestRelay::start(Script::Answer(vec![theirs, forged])).await;
+    let (mut updates, _) = start(&keys, &[&relay.url]).await;
+    assert_eq!(relays(&mut updates).await, Err(Unavailable::NoRelayList));
+}
+
+#[tokio::test]
+async fn a_list_counts_even_if_the_relay_never_finishes() {
+    let keys = Keys::generate();
+    let events = vec![list(&keys, &[("ws://127.0.0.1:1", "")])];
+    let relay = TestRelay::start(Script::Drop(events)).await;
+    let (mut updates, _) = start(&keys, &[&relay.url]).await;
+    assert_eq!(
+        relays(&mut updates).await,
+        Ok(vec![("ws://127.0.0.1:1".into(), RelayRole::Both)])
+    );
+}
+
+#[tokio::test]
+async fn each_request_goes_to_the_relays_with_its_role() {
+    let keys = Keys::generate();
+    let read = TestRelay::start(Script::Answer(vec![])).await;
+    let write = TestRelay::start(Script::Answer(vec![])).await;
+    let both = TestRelay::start(Script::Answer(vec![])).await;
+    let sign_in = sign_in_relay(&keys, &[(&read, "read"), (&write, "write"), (&both, "")]).await;
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+
+    let from = Request {
+        until: Some(1_700_000_000),
+        ..notes(About::FromUser)
+    };
+    // Asked before the list is found, so this also checks that requests wait for it.
+    let ids = [from, notes(About::MentioningUser)].map(|r| reader.request(r).unwrap());
+    let mut answers = Vec::new();
+    let mut finished = 0;
+    while finished < ids.len() {
+        match next(&mut updates).await {
+            Update::Answered { request, relay, .. } => answers.push((request, relay.to_string())),
+            Update::Finished(_) => finished += 1,
+            _ => {}
+        }
+    }
+    for (id, relays) in ids.into_iter().zip([[&write, &both], [&read, &both]]) {
+        for relay in relays {
+            assert!(answers.contains(&(id, relay.url.clone())), "{answers:?}");
+        }
+    }
+    assert_eq!(answers.len(), 4);
+
+    let from = Filter::new()
+        .author(keys.public_key())
+        .kind(Kind::TextNote)
+        .limit(50)
+        .until(Timestamp::from_secs(1_700_000_000));
+    let about = Filter::new()
+        .pubkey(keys.public_key())
+        .kind(Kind::TextNote)
+        .limit(50);
+    assert_eq!(write.filters(), std::slice::from_ref(&from));
+    assert_eq!(read.filters(), std::slice::from_ref(&about));
+    let mut filters = both.filters();
+    filters.sort_by_key(|f| f.authors.is_none());
+    assert_eq!(filters, [from, about]);
+}
+
+#[tokio::test]
+async fn a_request_no_relay_can_answer_finishes() {
+    let keys = Keys::generate();
+    let relay = TestRelay::start(Script::Answer(vec![])).await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "read")]).await;
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert!(answer.relays.is_empty() && answer.events.is_empty());
+    assert!(relay.filters().is_empty());
+}
+
+#[tokio::test]
+async fn slow_and_failed_relays_do_not_delay_the_others() {
+    let keys = Keys::generate();
+    let good = TestRelay::start(Script::Answer(vec![note(&keys, "hi")])).await;
+    let silent = TestRelay::start(Script::Silent).await;
+    let hanging = TestRelay::start(Script::NoHandshake).await;
+    let refusing = TestRelay::start(Script::Refuse("auth-required: sign in first")).await;
+    let dropping = TestRelay::start(Script::Drop(vec![])).await;
+    let listed = [&silent, &hanging, &refusing, &dropping, &good].map(|r| (r, ""));
+    let sign_in = sign_in_relay(&keys, &listed).await;
+
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+    relays(&mut updates).await.unwrap();
+    let asked = Instant::now();
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let answer = finish(&mut updates, id).await;
+    let waited = answer.first_event.unwrap() - asked;
+    assert!(waited < TIMEOUTS.answer, "{waited:?}");
+
+    assert_eq!(answer.from(&good), &Ok(1));
+    assert_eq!(answer.from(&silent), &Err(RelayFailure::TimedOut));
+    assert_eq!(answer.from(&hanging), &Err(RelayFailure::Unreachable));
+    assert_eq!(answer.from(&dropping), &Err(RelayFailure::Disconnected));
+    let refused = RelayFailure::Refused("auth-required: sign in first".into());
+    assert_eq!(answer.from(&refusing), &Err(refused.clone()));
+
+    let state = answer.state(&good);
+    assert_eq!(state.connection, Connection::Connected);
+    assert_eq!((state.results, &state.failure), (1, &None));
+    assert_eq!(answer.state(&refusing).failure, Some(refused));
+    assert_eq!(answer.state(&dropping).connection, Connection::Disconnected);
+}
+
+#[tokio::test]
+async fn a_relay_that_wants_sign_in_is_reported_as_refusing() {
+    let keys = Keys::generate();
+    let relay = LocalRelay::builder()
+        .nip42(LocalRelayBuilderNip42::read())
+        .build();
+    relay.run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let events = vec![list(&keys, &[(&url, "")])];
+    let sign_in = TestRelay::start(Script::Answer(events)).await;
+
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert!(
+        matches!(&answer.relays[0].1, Err(RelayFailure::Refused(m)) if m.starts_with("auth-required")),
+        "{:?}",
+        answer.relays
+    );
+}
+
+#[tokio::test]
+async fn duplicates_are_sent_once_but_counted_for_each_relay() {
+    let keys = Keys::generate();
+    let (shared, extra) = (note(&keys, "shared"), note(&keys, "extra"));
+    let first = TestRelay::start(Script::Answer(vec![shared.clone(), shared.clone()])).await;
+    let second = TestRelay::start(Script::Answer(vec![shared.clone(), extra.clone()])).await;
+    let sign_in = sign_in_relay(&keys, &[(&first, ""), (&second, "")]).await;
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+
+    // The same again for a second request: it is a new question, so it gets a full answer.
+    for results in [1, 2] {
+        let id = reader.request(notes(About::FromUser)).unwrap();
+        let answer = finish(&mut updates, id).await;
+        let mut ids: Vec<_> = answer.events.iter().map(|e| e.id.clone()).collect();
+        ids.sort();
+        let mut expected = vec![shared.id.to_hex(), extra.id.to_hex()];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert_eq!(answer.from(&first), &Ok(1));
+        assert_eq!(answer.from(&second), &Ok(2));
+        assert_eq!(answer.state(&first).results, results);
+        assert_eq!(answer.state(&second).results, 2 * results);
+    }
+}
+
+#[tokio::test]
+async fn invalid_and_unrequested_events_are_dropped() {
+    let keys = Keys::generate();
+    let good = note(&keys, "good");
+    let mut wrong_id = note(&keys, "original");
+    wrong_id.content = "changed".into();
+    let mut wrong_signature = note(&keys, "badly signed");
+    wrong_signature.sig = good.sig;
+    let relay = TestRelay::start(Script::Answer(vec![
+        wrong_id,
+        wrong_signature,
+        note(&Keys::generate(), "wrong author"),
+        EventBuilder::new(Kind::Metadata, "{}")
+            .finalize(&keys)
+            .unwrap(),
+        good.clone(),
+    ]))
+    .await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "")]).await;
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.events, [Event::from_nostr(good)]);
+    assert_eq!(answer.from(&relay), &Ok(1));
+}
+
+#[tokio::test]
+async fn stopping_during_lookup_closes_every_connection() {
+    let keys = Keys::generate();
+    let silent = TestRelay::start(Script::Silent).await;
+    let hanging = TestRelay::start(Script::NoHandshake).await;
+    let (mut updates, _reader) = start(&keys, &[&silent.url, &hanging.url]).await;
+    let waiting = timeout(Duration::from_millis(300), updates.next()).await;
+    assert!(waiting.is_err(), "the lookup must still be running");
+    assert_eq!((silent.open(), hanging.open()), (1, 1));
+
+    drop(updates);
+    // Sooner than any timeout could do it.
+    let stopped = Instant::now();
+    eventually("connections closed", || silent.open() + hanging.open() == 0).await;
+    assert!(stopped.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn stopping_while_reading_closes_every_connection() {
+    let keys = Keys::generate();
+    let good = TestRelay::start(Script::Answer(vec![])).await;
+    let silent = TestRelay::start(Script::Silent).await;
+    let hanging = TestRelay::start(Script::NoHandshake).await;
+    let listed = [(&good, ""), (&silent, ""), (&hanging, "")];
+    let sign_in = sign_in_relay(&keys, &listed).await;
+    let (mut updates, reader) = start(&keys, &[&sign_in.url]).await;
+    relays(&mut updates).await.unwrap();
+    let _ = reader.request(notes(About::FromUser));
+    eventually("a request in progress", || silent.filters().len() == 1).await;
+    eventually("all connected", || {
+        good.open() + silent.open() + hanging.open() == 3
+    })
+    .await;
+
+    drop(updates);
+    let stopped = Instant::now();
+    eventually("connections closed", || {
+        good.open() + silent.open() + hanging.open() == 0
+    })
+    .await;
+    assert!(stopped.elapsed() < Duration::from_millis(500));
+    eventually("requests refused", || {
+        reader.request(notes(About::FromUser)).is_none()
+    })
+    .await;
+}

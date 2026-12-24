@@ -13,7 +13,7 @@ name = "nodyn"
 path = "src/main.rs"
 
 [dependencies]
-nodyn-core = { workspace = true, features = ["signer"] }
+nodyn-core = { workspace = true, features = ["reader", "signer"] }
 
 [dependencies.libcosmic]
 workspace = true

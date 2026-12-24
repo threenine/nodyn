@@ -1,16 +1,19 @@
 //! Shared logic for the Nodyn applet and app.
 //!
 //! This crate holds no UI code. It owns the NIP-46 remote signer, the keyring
-//! session store and the shared account state, behind Nodyn's own types so the
+//! session store, the relay reader and the shared account state, behind Nodyn's own types so the
 //! fast-moving `nostr-sdk` and `nostr-connect` APIs stay out of the UI crates.
 //!
 //! Nodyn never receives, stores, generates or logs the user's private key. Every
 //! signature, encryption and decryption goes to a remote signer over NIP-46.
 //!
-//! The `signer` feature enables [`signer`] and [`session`]. The applet leaves it
-//! off: it only reads [`account::AccountState`].
+//! The `signer` feature enables [`signer`] and [`session`], and the `reader` feature
+//! enables [`reader`]. The applet leaves both off: it only reads
+//! [`account::AccountState`].
 
 pub mod account;
+#[cfg(feature = "reader")]
+pub mod reader;
 #[cfg(feature = "signer")]
 pub mod session;
 #[cfg(feature = "signer")]

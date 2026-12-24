@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use cosmic::app::CosmicFlags;
 use cosmic::cosmic_config::CosmicConfigEntry;
+use cosmic::iced::futures::{Stream, StreamExt};
 use cosmic::iced::task::Handle;
 use cosmic::iced::widget::qr_code;
-use cosmic::iced::{Alignment, Length};
+use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nodyn_core::account::{AccountState, shorten_npub, state_config};
+use nodyn_core::reader::{self, Reader, ReaderSettings, RelayState, Unavailable, Update};
 use nodyn_core::session::{KeyringStore, Session, SessionStore};
 use nodyn_core::signer::{
     self, AuthUrlCallback, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
@@ -50,6 +52,9 @@ enum Account {
     SignedIn {
         npub: String,
         link: Link,
+        /// What to read. From the session, so reading does not wait for the signer.
+        /// `None` if the saved session is unreadable, which reconnecting reports.
+        reader: Option<ReaderSettings>,
     },
 }
 
@@ -73,6 +78,60 @@ impl Link {
             _ => Self::Offline,
         }
     }
+}
+
+/// Tells the reader for one sign-in from the reader for another, so a late update from
+/// an earlier one is ignored.
+type SignInNumber = u64;
+
+/// What the reader has reported since the user signed in.
+#[derive(Default)]
+struct Reading {
+    sign_in: SignInNumber,
+    // Nothing shows or uses these yet. That starts with the profile, note and relay views
+    // (threenine/workspace#186, #187, #190 and #191).
+    #[allow(dead_code)]
+    reader: Option<Reader>,
+    #[allow(dead_code)]
+    unavailable: Option<Unavailable>,
+    relays: Vec<RelayState>,
+}
+
+impl Reading {
+    /// Forgets the last sign-in's reader and ignores anything it still sends.
+    fn reset(&mut self) {
+        *self = Self {
+            sign_in: self.sign_in + 1,
+            ..Self::default()
+        };
+    }
+
+    fn update(&mut self, sign_in: SignInNumber, update: Update) {
+        if sign_in != self.sign_in {
+            return;
+        }
+        match update {
+            Update::Started(reader) => self.reader = Some(reader),
+            Update::Unavailable(reason) => self.unavailable = Some(reason),
+            Update::Relays(relays) => self.relays = relays,
+            Update::Relay(state) => {
+                if let Some(relay) = self.relays.iter_mut().find(|r| r.address == state.address) {
+                    *relay = state;
+                }
+            }
+            // Nothing is requested yet.
+            Update::Event { .. } | Update::Answered { .. } | Update::Finished(_) => {}
+        }
+    }
+}
+
+/// Runs the reader for one sign-in. iced drops the stream when the subscription ends,
+/// which closes every relay connection.
+fn read_relays(
+    (sign_in, settings): &(SignInNumber, ReaderSettings),
+) -> impl Stream<Item = Message> + use<> {
+    let sign_in = *sign_in;
+    reader::read(settings.clone()).map(move |update| Message::Reading(sign_in, update))
 }
 
 /// What the app found in the keyring at startup.
@@ -107,6 +166,7 @@ pub enum Message {
     Reconnected(Attempt, Result<RemoteSigner, SignInError>),
     SignOut,
     SignedOut(Result<(), SignInError>),
+    Reading(SignInNumber, Update),
     DismissError,
 }
 
@@ -120,6 +180,7 @@ pub struct App {
     pending: Option<Handle>,
     /// The current attempt. Results from any other attempt are stale.
     attempt: Attempt,
+    reading: Reading,
 }
 
 impl cosmic::Application for App {
@@ -147,9 +208,21 @@ impl cosmic::Application for App {
             error: None,
             pending: None,
             attempt: 0,
+            reading: Reading::default(),
         };
         let load = cosmic::task::future(async { Message::Loaded(load_session().await) });
         (app, Task::batch([title, crate::theme::load_fonts(), load]))
+    }
+
+    /// Reads from the user's relays while they are signed in.
+    fn subscription(&self) -> Subscription<Message> {
+        match &self.account {
+            Account::SignedIn {
+                reader: Some(settings),
+                ..
+            } => Subscription::run_with((self.reading.sign_in, settings.clone()), read_relays),
+            _ => Subscription::none(),
+        }
     }
 
     /// Keeps the threenine theme when the user switches COSMIC between light and dark.
@@ -170,7 +243,7 @@ impl cosmic::Application for App {
                 Some(Message::Cancel),
             ),
             Account::WaitingForScan { qr, .. } => scan_view(qr.as_deref()),
-            Account::SignedIn { npub, link } => account_view(npub, link),
+            Account::SignedIn { npub, link, .. } => account_view(npub, link),
         };
 
         let mut column = widget::Column::new().spacing(16).max_width(480);
@@ -235,6 +308,7 @@ impl cosmic::Application for App {
                     } => Some(signer),
                     _ => None,
                 };
+                self.reading.reset();
                 publish_account(None);
                 return cosmic::task::future(async move {
                     if let Some(signer) = signer {
@@ -250,6 +324,7 @@ impl cosmic::Application for App {
                     ));
                 }
             }
+            Message::Reading(sign_in, update) => self.reading.update(sign_in, update),
             Message::DismissError => self.error = None,
         }
         Task::none()
@@ -263,11 +338,7 @@ impl App {
             Loaded::Session { npub, session } => {
                 // Show the account straight away and reconnect behind it, so an
                 // offline signer does not hold up the app.
-                publish_account(Some(npub.clone()));
-                self.account = Account::SignedIn {
-                    npub,
-                    link: Link::Reconnecting,
-                };
+                self.signed_in(npub, Link::Reconnecting, &session);
                 return self.reconnect(Some(session));
             }
             Loaded::Discarded(error) | Loaded::KeyringFailed(error) => {
@@ -277,12 +348,24 @@ impl App {
         Task::none()
     }
 
+    /// Shows the account, starts reading and tells the applet.
+    fn signed_in(&mut self, npub: String, link: Link, session: &Session) {
+        publish_account(Some(npub.clone()));
+        self.reading.reset();
+        self.account = Account::SignedIn {
+            npub,
+            link,
+            reader: session.reader_settings(),
+        };
+    }
+
     /// Shows the sign-in page, with an optional error, and tells the applet.
     fn sign_out_locally(&mut self, error: Option<SignInError>) {
         if let Some(error) = error {
             self.error = Some(error.to_string());
         }
         self.account = Account::SignedOut;
+        self.reading.reset();
         publish_account(None);
     }
 
@@ -324,11 +407,7 @@ impl App {
                 self.error = None;
                 self.bunker_input = Typed::default();
                 let npub = signed_in.signer.npub();
-                publish_account(Some(npub.clone()));
-                self.account = Account::SignedIn {
-                    npub,
-                    link: Link::Connected(signed_in.signer),
-                };
+                self.signed_in(npub, Link::Connected(signed_in.signer), &signed_in.session);
             }
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -619,7 +698,57 @@ fn publish_account(npub: Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    use nodyn_core::reader::{Connection, RelayAddress, RelayRole};
+
     use super::*;
+
+    fn relay(address: &str, connection: Connection) -> RelayState {
+        RelayState {
+            address: RelayAddress::parse(address).unwrap(),
+            role: RelayRole::Both,
+            connection,
+            results: 0,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn keeps_the_latest_state_of_each_relay() {
+        let mut reading = Reading::default();
+        let (a, b) = ("wss://a.example", "wss://b.example");
+        reading.update(
+            0,
+            Update::Relays(vec![
+                relay(a, Connection::Connecting),
+                relay(b, Connection::Connecting),
+            ]),
+        );
+        reading.update(0, Update::Relay(relay(b, Connection::Connected)));
+        assert_eq!(
+            reading.relays,
+            [
+                relay(a, Connection::Connecting),
+                relay(b, Connection::Connected)
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_updates_from_an_earlier_sign_in() {
+        let mut reading = Reading::default();
+        let relays = vec![relay("wss://a.example", Connection::Connected)];
+        reading.update(0, Update::Relays(relays.clone()));
+        reading.update(0, Update::Unavailable(Unavailable::NoRelayList));
+
+        reading.reset();
+        assert!(reading.relays.is_empty() && reading.unavailable.is_none());
+        reading.update(0, Update::Relays(relays.clone()));
+        reading.update(0, Update::Unavailable(Unavailable::NoRelayList));
+        assert!(reading.relays.is_empty() && reading.unavailable.is_none());
+
+        reading.update(1, Update::Relays(relays.clone()));
+        assert_eq!(reading.relays, relays);
+    }
 
     #[test]
     fn a_refusal_is_not_shown_as_offline() {
