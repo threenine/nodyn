@@ -60,6 +60,20 @@ enum Link {
     Reconnecting,
     /// The signer did not answer: reading still works, signing does not.
     Offline,
+    /// The signer answered and refused, for example because the user revoked Nodyn
+    /// there. The saved session stays until the user chooses to sign in again.
+    Refused,
+}
+
+impl Link {
+    /// The link to show after a reconnect failed without ending the session.
+    fn after_failure(error: &SignInError) -> Self {
+        if error.is_refusal() {
+            Self::Refused
+        } else {
+            Self::Offline
+        }
+    }
 }
 
 /// What the app found in the keyring at startup.
@@ -203,7 +217,7 @@ impl cosmic::Application for App {
             }
             Message::Retry => {
                 if let Account::SignedIn { link, .. } = &mut self.account
-                    && matches!(link, Link::Offline)
+                    && matches!(link, Link::Offline | Link::Refused)
                 {
                     *link = Link::Reconnecting;
                     self.error = None;
@@ -213,6 +227,8 @@ impl cosmic::Application for App {
             Message::Reconnected(attempt, result) => return self.reconnected(attempt, result),
             Message::SignOut => {
                 self.stop_pending();
+                // An error about the old connection means nothing on the sign-in page.
+                self.error = None;
                 let signer = match std::mem::replace(&mut self.account, Account::SignedOut) {
                     Account::SignedIn {
                         link: Link::Connected(signer),
@@ -376,7 +392,7 @@ impl App {
                 .discard();
             }
             Err(error) => {
-                *link = Link::Offline;
+                *link = Link::after_failure(&error);
                 self.error = Some(error.to_string());
             }
         }
@@ -517,6 +533,20 @@ fn account_view<'a>(npub: &str, link: &Link) -> Element<'a, Message> {
             ))
             .push(widget::button::standard("Try again").on_press(Message::Retry))
             .into(),
+        Link::Refused => widget::Column::new()
+            .spacing(8)
+            .push(widget::text::body(
+                "Your signer refused to reconnect, so Nodyn cannot sign or post. Reading still \
+                 works. If you removed Nodyn from your signer, sign in again.",
+            ))
+            .push(
+                widget::Row::new()
+                    .spacing(8)
+                    .push(widget::button::standard("Try again").on_press(Message::Retry))
+                    // Signing out deletes the refused session and opens the sign-in page.
+                    .push(widget::button::suggested("Sign in again").on_press(Message::SignOut)),
+            )
+            .into(),
     };
 
     widget::Column::new()
@@ -585,5 +615,28 @@ fn publish_account(npub: Option<String>) {
     let result = state_config().and_then(|config| AccountState { npub }.write_entry(&config));
     if let Err(error) = result {
         eprintln!("nodyn: could not save the account state: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_and_offline_signers_show_differently() {
+        assert!(matches!(
+            Link::after_failure(&SignInError::Rejected("unauthorized".into())),
+            Link::Refused
+        ));
+        for error in [
+            SignInError::Timeout,
+            SignInError::Signer("relay down".into()),
+            SignInError::Keyring("locked".into()),
+        ] {
+            assert!(
+                matches!(Link::after_failure(&error), Link::Offline),
+                "{error}"
+            );
+        }
     }
 }

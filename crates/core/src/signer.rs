@@ -32,6 +32,11 @@ pub const SIGNER_TIMEOUT: Duration = Duration::from_mins(2);
 pub const NOSTR_CONNECT_RELAYS: [&str; 2] =
     ["wss://relay.threenine.services", "wss://relay.nsec.app"];
 
+/// Permissions asked for in a `nostrconnect://` URI, as `method[:params]`. Nodyn only
+/// reads, so knowing who the user is is enough. Add `sign_event:<kind>` here when Nodyn
+/// starts publishing that kind, and nothing wider.
+pub const NOSTR_CONNECT_PERMS: [&str; 1] = ["get_public_key"];
+
 /// Called with an `auth_url` the signer asks the user to open. Only `https` URLs are
 /// passed on.
 pub type AuthUrlCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -81,6 +86,13 @@ impl SignInError {
             self,
             Self::AccountChanged | Self::CorruptSession(_) | Self::NoSession
         )
+    }
+
+    /// True if the signer answered and said no, as opposed to not answering at all.
+    /// The user may have revoked Nodyn there, so waiting for the signer will not help.
+    #[must_use]
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, Self::Rejected(_))
     }
 }
 
@@ -199,9 +211,33 @@ impl NostrConnectRequest {
     }
 
     /// The `nostrconnect://` URI to show as a QR code or copy.
+    ///
+    /// Built here rather than with the library's `Display`, which still writes the older
+    /// `metadata={…}` form, unencoded and without permissions. NIP-46 now uses separate
+    /// `name`, `url` and `perms` parameters. The library's own URI is still what
+    /// [`Self::connect`] uses: both carry the same key, relays and secret.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: a hex public key is a valid host.
     #[must_use]
     pub fn uri(&self) -> String {
-        self.uri.to_string()
+        let base = format!("nostrconnect://{}", self.keys.public_key().to_hex());
+        let mut uri = Url::parse(&base).expect("a hex public key is a valid host");
+        {
+            let mut query = uri.query_pairs_mut();
+            for relay in self.uri.relays() {
+                query.append_pair("relay", relay.as_str_without_trailing_slash());
+            }
+            if let Some(secret) = self.uri.secret() {
+                query.append_pair("secret", secret);
+            }
+            query
+                .append_pair("perms", &NOSTR_CONNECT_PERMS.join(","))
+                .append_pair("name", crate::NAME)
+                .append_pair("url", env!("CARGO_PKG_REPOSITORY"));
+        }
+        uri.into()
     }
 
     /// Waits for a signer to connect, up to [`SIGNER_TIMEOUT`].
@@ -232,7 +268,9 @@ impl fmt::Debug for NostrConnectRequest {
 /// # Errors
 ///
 /// See [`SignInError`]. A [`SignInError::Timeout`] or [`SignInError::Signer`] usually
-/// means the signer is offline: keep the session and show the app read-only.
+/// means the signer is offline: keep the session and show the app read-only. A
+/// [`SignInError::Rejected`] means it answered and refused: see
+/// [`SignInError::is_refusal`].
 pub async fn restore(
     session: &Session,
     on_auth_url: AuthUrlCallback,
@@ -356,28 +394,83 @@ mod tests {
         );
     }
 
+    /// The decoded query parameters of a URI, in order.
+    fn params(uri: &str) -> Vec<(String, String)> {
+        Url::parse(uri)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
     #[test]
-    fn nostr_connect_uri_offers_relays_name_and_secret() {
+    fn nostr_connect_uri_uses_separate_parameters() {
         let request = NostrConnectRequest::new();
         let uri = request.uri();
-        assert!(uri.starts_with("nostrconnect://"), "{uri}");
-        let parsed = NostrConnectUri::parse(&uri).unwrap();
-        assert_eq!(parsed.relays().len(), NOSTR_CONNECT_RELAYS.len());
-        assert!(parsed.secret().is_some_and(|s| !s.is_empty()));
-        assert!(uri.contains("Nodyn"));
-        // Each request gets its own keypair and secret.
-        assert_ne!(uri, NostrConnectRequest::new().uri());
+        let client_key = request.keys.public_key().to_hex();
+        assert!(
+            uri.starts_with(&format!("nostrconnect://{client_key}?")),
+            "{uri}"
+        );
+
+        // The secret must be the one the library waits for, or no signer can connect.
+        let secret = request.uri.secret().unwrap();
+        assert!(!secret.is_empty());
+        let expected = [
+            ("relay", NOSTR_CONNECT_RELAYS[0]),
+            ("relay", NOSTR_CONNECT_RELAYS[1]),
+            ("secret", secret),
+            ("perms", "get_public_key"),
+            ("name", "Nodyn"),
+            ("url", "https://github.com/threenine/nodyn"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        assert_eq!(params(&uri), expected);
+    }
+
+    #[test]
+    fn nostr_connect_uri_encodes_values() {
+        let uri = NostrConnectRequest::new().uri();
+        assert!(
+            uri.contains("relay=wss%3A%2F%2Frelay.threenine.services&"),
+            "{uri}"
+        );
+        assert!(
+            uri.contains("url=https%3A%2F%2Fgithub.com%2Fthreenine%2Fnodyn"),
+            "{uri}"
+        );
+        assert!(!uri.contains(['{', '}', '"', ' ']), "{uri}");
+    }
+
+    #[test]
+    fn each_nostr_connect_request_is_unique() {
+        let (a, b) = (NostrConnectRequest::new(), NostrConnectRequest::new());
+        assert_ne!(a.keys.public_key(), b.keys.public_key());
+        assert_ne!(a.uri.secret(), b.uri.secret());
     }
 
     #[test]
     fn debug_hides_connect_secret() {
         let request = NostrConnectRequest::new();
-        let secret = NostrConnectUri::parse(request.uri())
-            .unwrap()
-            .secret()
-            .unwrap()
-            .to_string();
-        assert!(!format!("{request:?}").contains(&secret));
+        let secret = request.uri.secret().unwrap();
+        assert!(!format!("{request:?}").contains(secret));
+    }
+
+    #[test]
+    fn a_refusal_is_not_an_offline_signer() {
+        let refused = SignInError::from(nostr_connect::error::Error::new(
+            ErrorKind::Rejected,
+            "unauthorized",
+        ));
+        assert!(refused.is_refusal());
+        // Kept until the user chooses to sign in again.
+        assert!(!refused.ends_session());
+
+        let timeout =
+            SignInError::from(nostr_connect::error::Error::new(ErrorKind::Timeout, "slow"));
+        assert_eq!(timeout, SignInError::Timeout);
+        assert!(!timeout.is_refusal());
+        assert!(!SignInError::Signer("relay down".into()).is_refusal());
     }
 
     #[test]
