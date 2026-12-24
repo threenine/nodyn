@@ -32,6 +32,14 @@ pub const SIGNER_TIMEOUT: Duration = Duration::from_mins(2);
 pub const NOSTR_CONNECT_RELAYS: [&str; 2] =
     ["wss://relay.threenine.services", "wss://relay.nsec.app"];
 
+/// NIP-46 permissions requested in a `nostrconnect://` URI. Nodyn only reads for now, so
+/// it asks for nothing beyond the public key. Add `sign_event:<kind>` here with the first
+/// feature that publishes that kind.
+const REQUESTED_PERMISSIONS: &str = "get_public_key";
+
+/// Where the signer can send the user to learn about Nodyn.
+const APP_URL: &str = env!("CARGO_PKG_REPOSITORY");
+
 /// Called with an `auth_url` the signer asks the user to open. Only `https` URLs are
 /// passed on.
 pub type AuthUrlCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -199,9 +207,32 @@ impl NostrConnectRequest {
     }
 
     /// The `nostrconnect://` URI to show as a QR code or copy.
+    ///
+    /// Built here because `nostr-connect` 0.45.4 still writes the older form, with the app
+    /// name as unescaped JSON in `metadata` and no way to request permissions. NIP-46 now
+    /// has a query parameter for each.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: a hex public key is a valid URI host.
     #[must_use]
     pub fn uri(&self) -> String {
-        self.uri.to_string()
+        let mut uri = Url::parse(&format!("nostrconnect://{}", self.keys.public_key()))
+            .expect("a hex public key is a valid host");
+        {
+            let mut query = uri.query_pairs_mut();
+            for relay in self.uri.relays() {
+                query.append_pair("relay", relay.as_str_without_trailing_slash());
+            }
+            if let Some(secret) = self.uri.secret() {
+                query.append_pair("secret", secret);
+            }
+            query
+                .append_pair("perms", REQUESTED_PERMISSIONS)
+                .append_pair("name", crate::NAME)
+                .append_pair("url", APP_URL);
+        }
+        uri.into()
     }
 
     /// Waits for a signer to connect, up to [`SIGNER_TIMEOUT`].
@@ -356,28 +387,66 @@ mod tests {
         );
     }
 
+    /// The decoded query parameters of a `nostrconnect://` URI.
+    fn params(uri: &str) -> Vec<(String, String)> {
+        Url::parse(uri)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    fn param(uri: &str, name: &str) -> Vec<String> {
+        params(uri)
+            .into_iter()
+            .filter_map(|(key, value)| (key == name).then_some(value))
+            .collect()
+    }
+
     #[test]
-    fn nostr_connect_uri_offers_relays_name_and_secret() {
+    fn nostr_connect_uri_has_the_nip46_parameters() {
         let request = NostrConnectRequest::new();
         let uri = request.uri();
-        assert!(uri.starts_with("nostrconnect://"), "{uri}");
-        let parsed = NostrConnectUri::parse(&uri).unwrap();
-        assert_eq!(parsed.relays().len(), NOSTR_CONNECT_RELAYS.len());
-        assert!(parsed.secret().is_some_and(|s| !s.is_empty()));
-        assert!(uri.contains("Nodyn"));
+        assert!(
+            uri.starts_with(&format!("nostrconnect://{}?", request.keys.public_key())),
+            "{uri}"
+        );
+        assert_eq!(param(&uri, "relay"), NOSTR_CONNECT_RELAYS);
+        assert_eq!(param(&uri, "name"), ["Nodyn"]);
+        assert_eq!(param(&uri, "url"), ["https://github.com/threenine/nodyn"]);
+        assert_eq!(param(&uri, "perms"), ["get_public_key"]);
+        // The older form of the URI.
+        assert!(param(&uri, "metadata").is_empty());
+    }
+
+    #[test]
+    fn nostr_connect_uri_carries_the_secret_the_connection_checks() {
+        let request = NostrConnectRequest::new();
+        let secret = param(&request.uri(), "secret");
+        assert_eq!(secret.len(), 1);
+        assert!(!secret[0].is_empty());
+        assert_eq!(request.uri.secret(), Some(secret[0].as_str()));
         // Each request gets its own keypair and secret.
-        assert_ne!(uri, NostrConnectRequest::new().uri());
+        let other = NostrConnectRequest::new();
+        assert_ne!(request.keys.public_key(), other.keys.public_key());
+        assert_ne!(secret, param(&other.uri(), "secret"));
+    }
+
+    #[test]
+    fn nostr_connect_uri_escapes_its_values() {
+        let uri = NostrConnectRequest::new().uri();
+        assert!(
+            uri.contains("relay=wss%3A%2F%2Frelay.threenine.services&"),
+            "{uri}"
+        );
+        assert!(!uri.contains(['{', '"', ' ']), "{uri}");
     }
 
     #[test]
     fn debug_hides_connect_secret() {
         let request = NostrConnectRequest::new();
-        let secret = NostrConnectUri::parse(request.uri())
-            .unwrap()
-            .secret()
-            .unwrap()
-            .to_string();
-        assert!(!format!("{request:?}").contains(&secret));
+        let secret = request.uri.secret().unwrap();
+        assert!(!format!("{request:?}").contains(secret));
     }
 
     #[test]
@@ -386,6 +455,8 @@ mod tests {
         assert!(SignInError::NoSession.ends_session());
         assert!(SignInError::CorruptSession("x".into()).ends_session());
         assert!(!SignInError::Timeout.ends_session());
+        // The user decides whether to try a refused session again.
+        assert!(!SignInError::Rejected("revoked".into()).ends_session());
         assert!(!SignInError::Signer("offline".into()).ends_session());
         assert!(!SignInError::Keyring("locked".into()).ends_session());
     }
