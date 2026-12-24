@@ -8,7 +8,7 @@ use cosmic::iced::widget::qr_code;
 use cosmic::iced::{Alignment, Length};
 use cosmic::prelude::*;
 use cosmic::widget;
-use nodyn_core::account::{AccountState, state_config};
+use nodyn_core::account::{AccountState, shorten_npub, state_config};
 use nodyn_core::session::{KeyringStore, Session, SessionStore};
 use nodyn_core::signer::{
     self, AuthUrlCallback, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
@@ -87,6 +87,7 @@ pub enum Message {
     ConnectBunker,
     ShowQrCode,
     CopyUri,
+    CopyNpub,
     Cancel,
     SignInFinished(Attempt, Result<SignedIn, SignInError>),
     Retry,
@@ -184,6 +185,11 @@ impl cosmic::Application for App {
             Message::CopyUri => {
                 if let Account::WaitingForScan { uri, .. } = &self.account {
                     return cosmic::iced::clipboard::write(uri.clone());
+                }
+            }
+            Message::CopyNpub => {
+                if let Account::SignedIn { npub, .. } = &self.account {
+                    return cosmic::iced::clipboard::write(npub.clone());
                 }
             }
             Message::Cancel => {
@@ -487,7 +493,15 @@ fn scan_view(qr: Option<&qr_code::Data>) -> Element<'_, Message> {
         .into()
 }
 
-fn account_view<'a>(npub: &'a str, link: &Link) -> Element<'a, Message> {
+fn account_view<'a>(npub: &str, link: &Link) -> Element<'a, Message> {
+    // The whole key is one long word that does not fit the section, so show it
+    // shortened. Copy gives the whole key.
+    let public_key = widget::Row::new()
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push(widget::text::body(shorten_npub(npub)).width(Length::Fill))
+        .push(widget::button::standard("Copy").on_press(Message::CopyNpub));
+
     let status: Element<'_, Message> = match link {
         Link::Connected(_) => widget::text::body("Connected to your signer.").into(),
         Link::Reconnecting => widget::Row::new()
@@ -511,7 +525,7 @@ fn account_view<'a>(npub: &'a str, link: &Link) -> Element<'a, Message> {
         .push(
             widget::settings::section()
                 .title("Signed in as")
-                .add(widget::text::body(npub))
+                .add(public_key)
                 .add(status),
         )
         .push(widget::button::destructive("Sign out").on_press(Message::SignOut))
