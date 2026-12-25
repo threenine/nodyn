@@ -28,21 +28,24 @@ pub fn card<'a, Message: 'static>(
         .into()
 }
 
-/// A card with a title, a Close button and content that scrolls.
+/// A card with a title and content that scrolls. It has a Close button if there is something to
+/// go back to.
 pub fn panel<'a, Message: Clone + 'static>(
     title: &'a str,
-    on_close: Message,
+    on_close: Option<Message>,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let header = widget::Row::new()
         .align_y(Alignment::Center)
+        // As tall without the button.
+        .height(44)
         .padding([12, 12, 0, 24])
         .push(
             widget::text::heading(title)
                 .class(theme::SECONDARY_TEXT)
                 .width(Length::Fill),
         )
-        .push(widget::button::text("Close").on_press(on_close));
+        .push_maybe(on_close.map(|on_close| widget::button::text("Close").on_press(on_close)));
     let content = widget::scrollable(
         widget::container(content)
             .padding([12, 24, 24, 24])

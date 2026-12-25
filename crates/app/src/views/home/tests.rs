@@ -23,6 +23,7 @@ type Ui<'a> = Simulator<'a, Message, cosmic::Theme, cosmic::Renderer>;
 const ACCOUNT_OPEN: Home = Home {
     view: View::Notes,
     panel: Some(Panel::Account),
+    selected: None,
     copied: false,
 };
 
@@ -45,11 +46,26 @@ fn no_notes() -> &'static Notes {
     Box::leak(Box::default())
 }
 
+/// No follow list has been found.
+fn no_follows() -> &'static Follows {
+    Box::leak(Box::default())
+}
+
+const NO_FOLLOWS: &str = "Looking for your follow list…";
+
 fn ui(size: Size, state: Home, error: Option<&'static str>) -> Ui<'static> {
     Simulator::with_size(
         settings(),
         size,
-        home(state, user(), &Link::Refused, nobody(), no_notes(), error),
+        home(
+            state,
+            user(),
+            &Link::Refused,
+            nobody(),
+            no_notes(),
+            no_follows(),
+            error,
+        ),
     )
 }
 
@@ -71,8 +87,8 @@ fn the_right_column_needs_a_900px_window() {
     for (width, wide) in [(884.0, true), (883.0, false)] {
         let mut ui = ui(Size::new(width, 700.0), Home::default(), None);
         assert!(shows(&mut ui, heading));
-        for list in [View::Following, View::Followers] {
-            assert_eq!(shows(&mut ui, list.placeholder()), wide, "{width}");
+        for text in [NO_FOLLOWS, NO_FOLLOWERS] {
+            assert_eq!(shows(&mut ui, text), wide, "{width}");
         }
     }
 }
@@ -82,7 +98,7 @@ fn an_open_panel_replaces_the_right_column_or_the_main_area() {
     let heading = View::Notes.heading();
     let mut wide = ui(Size::new(884.0, 700.0), ACCOUNT_OPEN, None);
     assert!(shows(&mut wide, heading) && shows(&mut wide, "Sign out"));
-    assert!(!shows(&mut wide, View::Following.placeholder()));
+    assert!(!shows(&mut wide, NO_FOLLOWS));
 
     let mut narrow = ui(Size::new(883.0, 700.0), ACCOUNT_OPEN, None);
     assert!(!shows(&mut narrow, heading) && shows(&mut narrow, "Sign out"));
@@ -115,7 +131,7 @@ fn toolbar_labels_fit_the_smallest_window() {
         let state = Home {
             view: current,
             panel: (label == "Account").then_some(Panel::Account),
-            copied: false,
+            ..Home::default()
         };
         let bounds = in_window(&mut ui(SMALLEST, state, None), SMALLEST, label);
 
@@ -175,7 +191,15 @@ async fn profiles_fit_the_smallest_window() {
                 panel: Some(panel),
                 ..Home::default()
             };
-            let view = home(state, person, &Link::Offline, &known, no_notes(), None);
+            let view = home(
+                state,
+                person,
+                &Link::Offline,
+                &known,
+                no_notes(),
+                no_follows(),
+                None,
+            );
             let mut ui: Ui<'_> = Simulator::with_size(settings(), size, view);
             let shown = Person {
                 key: person,
@@ -215,10 +239,18 @@ async fn a_profile_shows_who_it_is_and_their_latest_note() {
     let state = Home {
         view: View::Following,
         panel: Some(Panel::Profile(person)),
-        copied: false,
+        ..Home::default()
     };
     let show = |state| {
-        let view = home(state, user(), &Link::Offline, &known, no_notes(), None);
+        let view = home(
+            state,
+            user(),
+            &Link::Offline,
+            &known,
+            no_notes(),
+            no_follows(),
+            None,
+        );
         Simulator::<Message, cosmic::Theme, cosmic::Renderer>::with_size(settings(), size, view)
     };
     let mut ui = show(state);
@@ -254,7 +286,14 @@ fn a_person_row_says_which_row_opened_the_profile() {
     };
     let size = Size::new(300.0, 60.0);
     let long = "W".repeat(100);
-    let row = widgets::person_row(person, id.clone(), &long, Some("Follows you"));
+    let row = widgets::person_row(
+        person,
+        id.clone(),
+        long.clone(),
+        Some("Follows you"),
+        7,
+        false,
+    );
     let mut ui: Ui<'_> = Simulator::with_size(settings(), size, row);
     let label = in_window(&mut ui, size, "Follows you");
     let line = in_window(&mut ui, size, &long);
@@ -313,7 +352,15 @@ fn toolbar_items_work_by_click() {
 }
 
 fn keyboard_view(state: Home) -> Element<'static, Message> {
-    home(state, user(), &Link::Offline, nobody(), no_notes(), None)
+    home(
+        state,
+        user(),
+        &Link::Offline,
+        nobody(),
+        no_notes(),
+        no_follows(),
+        None,
+    )
 }
 
 #[test]

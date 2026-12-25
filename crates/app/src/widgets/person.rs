@@ -1,5 +1,7 @@
 //! A person in a list, and at the top of a profile.
 
+use std::borrow::Cow;
+
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::widget::container;
 use cosmic::iced::{Alignment, Background, Border, Length};
@@ -31,20 +33,21 @@ impl Person<'_> {
 }
 
 /// A button for one person: their avatar and name, with `line` below and `label` on the right.
-/// Give each row its own `id`, so focus can return to it when the profile closes.
-// Used by the lists of people (threenine/workspace#187 and #188).
-#[allow(dead_code)]
+/// Give each row its own `id`, so focus can return to it when the profile closes. `padding` is
+/// above and below. A `selected` row is filled in.
 pub fn person_row<'a>(
     person: Person<'_>,
     id: Id,
-    line: &'a str,
+    line: impl Into<Cow<'a, str>>,
     label: Option<&'a str>,
+    padding: u16,
+    selected: bool,
 ) -> Element<'a, Message> {
     let text = widget::Column::new()
         .width(Length::Fill)
         .push(one_line(widget::text::heading(person.name())))
         .push(one_line(
-            widget::text::body(line).class(theme::SECONDARY_TEXT),
+            widget::text::body(line.into()).class(theme::SECONDARY_TEXT),
         ));
     let content = widget::Row::new()
         .spacing(12)
@@ -54,9 +57,9 @@ pub fn person_row<'a>(
         .push_maybe(label.map(|label| widget::text::caption(label).class(theme::SECONDARY_TEXT)));
     button::custom(content)
         .id(id.clone())
-        .padding([7, 12])
+        .padding([padding, 12])
         .width(Length::Fill)
-        .class(row_class())
+        .class(row_class(selected))
         .on_press(Message::OpenProfile(person.key, id))
         .into()
 }
@@ -136,12 +139,12 @@ pub fn quiet_button(
     button::custom(text)
         .id(id)
         .padding([8, 8])
-        .class(row_class())
+        .class(row_class(false))
         .on_press(on_press)
         .into()
 }
 
-fn row_class() -> cosmic::theme::Button {
+fn row_class(selected: bool) -> cosmic::theme::Button {
     let style = |filled: bool| {
         move |focused: bool, theme: &cosmic::Theme| {
             let colours = colours(theme);
@@ -157,8 +160,8 @@ fn row_class() -> cosmic::theme::Button {
         }
     };
     cosmic::theme::Button::Custom {
-        active: Box::new(style(false)),
-        disabled: Box::new(move |theme| style(false)(false, theme)),
+        active: Box::new(style(selected)),
+        disabled: Box::new(move |theme| style(selected)(false, theme)),
         hovered: Box::new(style(true)),
         pressed: Box::new(style(true)),
     }

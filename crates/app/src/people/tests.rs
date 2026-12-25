@@ -46,7 +46,7 @@ pub async fn with_open(person: PersonKey, profile: &str, note: Option<(u64, &str
     }
     for request in [notes, deletions].into_iter().flatten() {
         people.answered(request, true);
-        people.finished(request);
+        people.finished(request, None);
     }
     people
 }
@@ -80,27 +80,27 @@ async fn people_are_asked_about_in_batches_and_once_until_a_refresh() {
     let everyone: Vec<_> = (0..250).map(person).collect();
 
     // Before reading starts, they wait.
-    people.show(None, everyone.clone());
+    people.show(None, Place::List, everyone.clone());
     assert!(people.requests.is_empty());
 
     // The same person can be on screen twice.
     let twice = [everyone.clone(), everyone.clone()].concat();
-    people.show(Some(&reader), twice);
+    people.show(Some(&reader), Place::List, twice);
     let first = requests(&people);
     let mut sizes: Vec<_> = people.requests.values().map(|a| a.people.len()).collect();
     sizes.sort_unstable();
     assert_eq!(sizes, [50, 100, 100]);
 
-    people.show(Some(&reader), everyone.clone());
+    people.show(Some(&reader), Place::List, everyone.clone());
     // Still being asked about.
     people.refresh(&reader);
     assert_eq!(requests(&people), first);
 
     for request in first {
         people.answered(request, true);
-        people.finished(request);
+        people.finished(request, None);
     }
-    people.show(Some(&reader), everyone);
+    people.show(Some(&reader), Place::List, everyone);
     assert!(people.requests.is_empty());
     people.refresh(&reader);
     assert_eq!(people.requests.len(), 3);
@@ -110,12 +110,15 @@ async fn people_are_asked_about_in_batches_and_once_until_a_refresh() {
 async fn people_are_asked_about_again_if_no_relay_answered() {
     let (_updates, reader) = reader().await;
     let mut people = People::default();
-    people.show(Some(&reader), vec![person(1)]);
+    people.show(Some(&reader), Place::List, vec![person(1)]);
     let request = requests(&people)[0];
     people.answered(request, false);
-    people.finished(request);
+    people.finished(request, None);
+    // Not while they stay on screen, or it would never stop asking.
+    people.show(Some(&reader), Place::List, vec![person(1)]);
     assert!(people.requests.is_empty());
-    people.show(Some(&reader), vec![person(1)]);
+    people.show(Some(&reader), Place::List, vec![]);
+    people.show(Some(&reader), Place::List, vec![person(1)]);
     assert_eq!(people.requests.len(), 1);
 }
 
@@ -123,7 +126,7 @@ async fn people_are_asked_about_again_if_no_relay_answered() {
 async fn the_newest_profile_is_kept_until_it_is_deleted() {
     let (_updates, reader) = reader().await;
     let mut people = People::default();
-    people.show(Some(&reader), vec![person(1)]);
+    people.show(Some(&reader), Place::List, vec![person(1)]);
     let request = requests(&people)[0];
     for (created_at, content, expected) in [
         (20, r#"{"name":"new"}"#, "new"),
@@ -182,7 +185,7 @@ async fn the_latest_note_is_the_newest_that_is_not_deleted() {
 
     // A refresh keeps showing it.
     people.refresh(&reader);
-    people.finished(notes);
+    people.finished(notes, None);
     let deletions = people.latest.as_ref().unwrap().deletions.request.unwrap();
     people.answered(deletions, true);
     assert_eq!(people.latest(), note("newer", 20));
@@ -197,7 +200,7 @@ async fn no_note_is_not_the_same_as_no_answer() {
         assert_eq!(people.latest(), Latest::Looking);
         for request in [notes, deletions] {
             people.answered(request, answered);
-            people.finished(request);
+            people.finished(request, None);
         }
         assert_eq!(people.latest(), expected);
     }
@@ -213,7 +216,7 @@ async fn answers_for_a_closed_profile_are_ignored() {
     people.add(notes, &event(person(1), NOTE, 10, "late"));
     for request in [notes, deletions] {
         people.answered(request, true);
-        people.finished(request);
+        people.finished(request, None);
     }
     people.answered(second_deletions, true);
     assert_eq!(people.latest(), Latest::Looking);
@@ -224,4 +227,119 @@ fn notes_dated_in_the_future_are_not_asked_for() {
     let [notes, deletions] = LatestNote::new(person(1)).requests(50);
     assert_eq!((notes.kinds, notes.until), (vec![NOTE], Some(50)));
     assert_eq!((deletions.kinds, deletions.until), (vec![DELETION], None));
+}
+
+#[tokio::test]
+async fn few_requests_run_at_once_and_all_are_sent_in_the_end() {
+    let (_updates, reader) = reader().await;
+    let mut people = People::default();
+    let everyone: Vec<_> = (0..2000).map(person).collect();
+    people.show(Some(&reader), Place::List, everyone.clone());
+    let mut asked = Vec::new();
+    let mut sent = 0;
+    while people.is_looking() {
+        assert!(people.requests.len() <= REQUESTS_AT_ONCE);
+        let request = requests(&people)[0];
+        asked.extend(people.requests[&request].people.clone());
+        sent += 1;
+        // Every other one is refused by every relay.
+        people.answered(request, sent % 2 == 0);
+        people.finished(request, Some(&reader));
+    }
+    assert_eq!(sent, 20);
+    asked.sort_unstable();
+    assert_eq!(asked, everyone);
+}
+
+#[tokio::test]
+async fn whoever_is_on_screen_is_asked_about_first() {
+    let (_updates, reader) = reader().await;
+    let mut people = People::default();
+    people.show(Some(&reader), Place::List, (0..2000).map(person).collect());
+    people.show(Some(&reader), Place::List, vec![person(1999)]);
+    let first = requests(&people)[0];
+    people.finished(first, Some(&reader));
+    let last = *requests(&people).last().unwrap();
+    assert!(people.requests[&last].people.contains(&person(1999)));
+}
+
+#[tokio::test]
+async fn one_place_does_not_replace_who_is_in_another() {
+    let (_updates, reader) = reader().await;
+    let mut people = People::default();
+    people.show(Some(&reader), Place::Notes, vec![person(1)]);
+    people.show(Some(&reader), Place::List, vec![person(2)]);
+    for request in requests(&people) {
+        people.answered(request, true);
+        people.finished(request, Some(&reader));
+    }
+    people.refresh(&reader);
+    let asked: HashSet<_> = people
+        .requests
+        .values()
+        .flat_map(|asked| asked.people.clone())
+        .collect();
+    assert_eq!(asked, HashSet::from([person(1), person(2)]));
+}
+
+fn listing(count: u32) -> Listing {
+    let mut listing = Listing::default();
+    listing.set((0..count).map(person).collect());
+    listing
+}
+
+#[test]
+fn only_profiles_near_the_view_are_needed() {
+    let mut listing = listing(2000);
+    // Not until the list has been shown.
+    assert!(listing.needed().is_empty() && listing.needed_beside().is_empty());
+    for (seen, from, to) in [
+        (0, 0, 100),
+        (12, 0, 100),
+        (70, 0, 200),
+        (199, 100, 300),
+        (1999, 1900, 2000),
+    ] {
+        listing.seen(seen);
+        assert_eq!(listing.needed().first(), Some(&person(from)), "{seen}");
+        assert_eq!(listing.needed().last(), Some(&person(to - 1)), "{seen}");
+    }
+    assert!(listing.needed_beside().is_empty());
+    listing.search("n".into());
+    assert_eq!(listing.needed().len(), 2000);
+    listing.search(" ".into());
+    assert_eq!(listing.needed().len(), 100);
+    // A shorter list may arrive before the view changes.
+    listing.seen(1500);
+    listing.set(vec![person(1)]);
+    assert!(listing.needed().is_empty());
+}
+
+#[tokio::test]
+async fn search_finds_names_identifiers_and_descriptions() {
+    let (_updates, reader) = reader().await;
+    let mut people = People::default();
+    people.show(Some(&reader), Place::List, vec![person(1)]);
+    let request = requests(&people)[0];
+    let mut listing = listing(4);
+    let found = |listing: &mut Listing, people: &People, query: &str| {
+        listing.search(query.into());
+        listing.rows(people).to_vec()
+    };
+    assert_eq!(found(&mut listing, &people, "nerys"), []);
+
+    let nerys = r#"{"name":"Nerys Pugh","nip05":"np@Example.org","about":"Type\nDesigner Éa"}"#;
+    people.add(request, &event(person(1), PROFILE, 1, nerys));
+    // The same search finds someone whose profile has arrived meanwhile.
+    listing.changed();
+    assert_eq!(listing.rows(&people), [person(1)]);
+    for query in [" PUGH ", "@example", "designer", "éA"] {
+        assert_eq!(found(&mut listing, &people, query), [person(1)], "{query}");
+    }
+    // Not across two of them, nor by public key.
+    let npub = person(1).npub();
+    for query in ["pugh np", "pughnp", &npub] {
+        assert_eq!(found(&mut listing, &people, query), [], "{query}");
+    }
+    assert_eq!(found(&mut listing, &people, "  ").len(), 4);
 }

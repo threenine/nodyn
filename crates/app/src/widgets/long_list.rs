@@ -97,6 +97,7 @@ pub struct LongList<'a, K, Message> {
     view: Box<dyn Fn(usize) -> Element<'a, Message> + 'a>,
     is_heading: Box<dyn Fn(usize) -> bool + 'a>,
     on_view: Option<Box<dyn Fn(usize) -> Message + 'a>>,
+    page_keys: bool,
     /// The rows laid out, in order.
     rows: Vec<Row<'a, K, Message>>,
 }
@@ -125,6 +126,7 @@ impl<'a, K: Clone + Eq + Hash + 'static, Message> LongList<'a, K, Message> {
             view: Box::new(view),
             is_heading: Box::new(|_| false),
             on_view: None,
+            page_keys: true,
             rows: Vec::new(),
         }
     }
@@ -139,6 +141,12 @@ impl<'a, K: Clone + Eq + Hash + 'static, Message> LongList<'a, K, Message> {
     /// Sent with the last row in view, whenever that or the length changes.
     pub fn on_view(mut self, on_view: impl Fn(usize) -> Message + 'a) -> Self {
         self.on_view = Some(Box::new(on_view));
+        self
+    }
+
+    /// Leaves Page Up, Page Down, Home and End to another list in the same window.
+    pub fn without_page_keys(mut self) -> Self {
+        self.page_keys = false;
         self
     }
 }
@@ -684,6 +692,11 @@ impl<K: Clone + Eq + Hash + 'static, Message> Widget<Message, cosmic::Theme, cos
             }) => {
                 let page = (bounds.height - PAGE_OVERLAP).max(bounds.height / 2.0);
                 match key {
+                    Named::PageDown | Named::PageUp | Named::Home | Named::End
+                        if !self.page_keys =>
+                    {
+                        return;
+                    }
                     Named::PageDown => self.scroll_by(page),
                     Named::PageUp => self.scroll_by(-page),
                     Named::ArrowDown if state.focused => self.scroll_by(WHEEL_STEP),
