@@ -5,10 +5,13 @@ use cosmic::iced::Length;
 use cosmic::prelude::*;
 use cosmic::widget;
 
-use super::account;
+use nodyn_core::profile::PersonKey;
+
+use super::{account, profile};
 use crate::app::{Link, Message};
+use crate::people::People;
 use crate::theme;
-use crate::widgets::{card, panel, toolbar};
+use crate::widgets::{Person, card, panel, toolbar};
 
 /// The narrowest content with a right column: a 900px window, less the 16px libcosmic
 /// takes for its borders and padding.
@@ -57,6 +60,7 @@ impl View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     Account,
+    Profile(PersonKey),
 }
 
 /// Where the user is in the main window.
@@ -64,14 +68,17 @@ pub enum Panel {
 pub struct Home {
     pub view: View,
     pub panel: Option<Panel>,
+    /// Whether the public key in the panel has been copied since it opened.
+    pub copied: bool,
 }
 
 /// The whole window below the header. `error` shows above the main area, or above the panel
 /// covering it.
 pub fn home<'a>(
     home: Home,
-    npub: &'a str,
+    user: PersonKey,
     link: &'a Link,
+    people: &'a People,
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
     // Measures the space rather than using libcosmic's window width, which is not adjusted
@@ -79,7 +86,9 @@ pub fn home<'a>(
     widget::responsive(move |size| {
         let wide = size.width >= WIDE;
         let height = size.height - BOTTOM;
-        let open = home.panel.map(|panel| open_panel(panel, npub, link));
+        let open = home
+            .panel
+            .map(|panel| open_panel(panel, home.copied, user, link, people));
 
         let (main, right) = match open {
             Some(panel) if wide => (main_area(home.view), Some(panel)),
@@ -94,7 +103,7 @@ pub fn home<'a>(
         widget::Row::new()
             .spacing(GAP)
             .height(height)
-            .push(toolbar(home, wide, height))
+            .push(toolbar(home, user, wide, height))
             .push(widget::container(main).width(Length::FillPortion(123)))
             .push_maybe(right.map(|r| widget::container(r).width(Length::FillPortion(100))))
             .into()
@@ -102,10 +111,23 @@ pub fn home<'a>(
     .into()
 }
 
-fn open_panel<'a>(panel: Panel, npub: &'a str, link: &'a Link) -> Element<'a, Message> {
-    match panel {
-        Panel::Account => self::panel("Account", Message::ClosePanel, account(npub, link)),
-    }
+fn open_panel<'a>(
+    panel: Panel,
+    copied: bool,
+    user: PersonKey,
+    link: &'a Link,
+    people: &'a People,
+) -> Element<'a, Message> {
+    let person = |key| Person {
+        key,
+        profile: people.profile(key),
+        own: key == user,
+    };
+    let (title, content) = match panel {
+        Panel::Account => ("Account", account(person(user), copied, link)),
+        Panel::Profile(key) => ("Profile", profile(person(key), copied, people.latest())),
+    };
+    self::panel(title, Message::ClosePanel, content)
 }
 
 fn main_area<'a>(view: View) -> Element<'a, Message> {

@@ -1,5 +1,6 @@
 //! One account's database, on top of `nostr-sqlite`.
 
+use std::collections::BTreeSet;
 use std::fs::DirBuilder;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -88,6 +89,10 @@ impl Database {
 
     /// The stored events that match, newest first.
     pub async fn find(&mut self, filter: Filter) -> Vec<Event> {
+        // The library takes no authors to mean any author.
+        if filter.authors.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Vec::new();
+        }
         match self.query(filter).await {
             Ok(events) => events,
             Err(error) => {

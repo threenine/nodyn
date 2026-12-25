@@ -11,6 +11,7 @@ use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nodyn_core::account::{AccountState, state_config};
+use nodyn_core::profile::PersonKey;
 use nodyn_core::reader::{
     self, About, Reader, ReaderSettings, RelayState, Request, RequestId, Unavailable, Update,
 };
@@ -21,6 +22,7 @@ use nodyn_core::signer::{
 };
 use nodyn_core::store::Accounts;
 
+use crate::people::People;
 use crate::views::{self, Home, Panel, RelayEditor, View};
 use crate::widgets;
 
@@ -60,10 +62,10 @@ enum Account {
         /// The relays in the link.
         relays: SignInRelays,
     },
-    /// Signed in. The `npub` comes from the saved session, so it shows even while
+    /// Signed in. The user comes from the saved session, so it shows even while
     /// the signer cannot be reached.
     SignedIn {
-        npub: String,
+        user: PersonKey,
         link: Link,
         /// What to read. From the session, so reading does not wait for the signer.
         /// `None` if the saved session is unreadable, which reconnecting reports.
@@ -107,8 +109,10 @@ struct Reading {
     #[allow(dead_code)]
     unavailable: Option<Unavailable>,
     relays: Vec<RelayState>,
-    /// Requests that some relay has still to answer.
+    /// Requests for the user's own events that some relay has still to answer. Requests about
+    /// other people are kept apart, in `people`, so a slow one never holds up a refresh.
     unfinished: HashSet<RequestId>,
+    people: People,
 }
 
 impl Reading {
@@ -127,6 +131,7 @@ impl Reading {
         match update {
             Update::Started(reader) => {
                 self.unfinished.extend(request_newest(&reader));
+                self.people.refresh(&reader);
                 self.reader = Some(reader);
             }
             Update::Unavailable(reason) => {
@@ -139,6 +144,7 @@ impl Reading {
                 self.relays = relays;
                 if changed && let Some(reader) = &self.reader {
                     self.unfinished.extend(request_newest(reader));
+                    self.people.refresh(reader);
                 }
             }
             Update::Relay(state) => {
@@ -148,13 +154,20 @@ impl Reading {
             }
             Update::Finished(request) => {
                 self.unfinished.remove(&request);
+                self.people.finished(request);
             }
-            // The reader has saved these. Showing them starts with the profile and note
-            // views (threenine/workspace#186 and #187).
-            Update::Saved { .. }
-            | Update::Event { .. }
-            | Update::Deleted(_)
-            | Update::Answered { .. } => {}
+            // The user's own notes are only saved so far. Showing them comes with the notes
+            // view (threenine/workspace#187).
+            Update::Saved { request, events } => {
+                for event in &events {
+                    self.people.add(request, event);
+                }
+            }
+            Update::Event { request, event } => self.people.add(request, &event),
+            Update::Deleted(events) => self.people.delete(&events),
+            Update::Answered {
+                request, result, ..
+            } => self.people.answered(request, result.is_ok()),
         }
     }
 
@@ -164,6 +177,7 @@ impl Reading {
             && let Some(reader) = &self.reader
         {
             self.unfinished.extend(request_newest(reader));
+            self.people.refresh(reader);
         }
     }
 }
@@ -209,7 +223,7 @@ fn read_relays(
 pub enum Loaded {
     NoSession,
     Session {
-        npub: String,
+        user: PersonKey,
         session: Session,
     },
     /// The session cannot be used and has been deleted, with any saved events.
@@ -235,7 +249,8 @@ pub enum Message {
     SaveRelays,
     CancelRelays,
     CopyUri,
-    CopyNpub,
+    /// Copies the whole `npub`.
+    CopyNpub(PersonKey),
     Cancel,
     SignInFinished(Attempt, Result<SignedIn, SignInError>),
     Retry,
@@ -248,6 +263,8 @@ pub enum Message {
     Show(View),
     Refresh,
     OpenAccount,
+    /// Opens someone's profile. Focus returns to the given widget when it closes.
+    OpenProfile(PersonKey, widget::Id),
     ClosePanel,
 }
 
@@ -267,6 +284,8 @@ pub struct App {
     attempt: Attempt,
     reading: Reading,
     home: Home,
+    /// What opened the panel. Focus returns there when it closes.
+    opener: Option<widget::Id>,
     /// Where events are saved.
     accounts: Accounts,
 }
@@ -311,6 +330,7 @@ impl cosmic::Application for App {
             attempt: 0,
             reading: Reading::default(),
             home: Home::default(),
+            opener: None,
             accounts,
         };
         (app, Task::batch([title, crate::theme::load_fonts(), load]))
@@ -360,8 +380,9 @@ impl cosmic::Application for App {
                 Some(Message::Cancel),
             ),
             Account::WaitingForScan { qr, relays, .. } => views::scan(qr.as_deref(), relays),
-            Account::SignedIn { npub, link, .. } => {
-                return views::home(self.home, npub, link, self.error.as_deref());
+            Account::SignedIn { user, link, .. } => {
+                let people = &self.reading.people;
+                return views::home(self.home, *user, link, people, self.error.as_deref());
             }
         };
 
@@ -425,10 +446,9 @@ impl cosmic::Application for App {
                     return cosmic::iced::clipboard::write(uri.clone());
                 }
             }
-            Message::CopyNpub => {
-                if let Account::SignedIn { npub, .. } = &self.account {
-                    return cosmic::iced::clipboard::write(npub.clone());
-                }
+            Message::CopyNpub(person) => {
+                self.home.copied = true;
+                return cosmic::iced::clipboard::write(person.npub());
             }
             Message::Cancel => {
                 if self.is_waiting() {
@@ -449,31 +469,8 @@ impl cosmic::Application for App {
                 }
             }
             Message::Reconnected(attempt, result) => return self.reconnected(attempt, result),
-            Message::SignOut => {
-                self.stop_pending();
-                // A reconnect error means nothing on the sign-in page.
-                self.error = None;
-                let signer = match std::mem::replace(&mut self.account, Account::SigningOut) {
-                    Account::SignedIn {
-                        link: Link::Connected(signer),
-                        ..
-                    } => Some(signer),
-                    _ => None,
-                };
-                return self.end_session(signer);
-            }
-            Message::SignedOut(result) => {
-                self.account = Account::SignedOut;
-                if let Err(error) = result {
-                    // Keep the reason the session ended, if there is one.
-                    let reason = self
-                        .error
-                        .take()
-                        .map(|e| format!("{e} "))
-                        .unwrap_or_default();
-                    self.error = Some(format!("{reason}{error}"));
-                }
-            }
+            Message::SignOut => return self.sign_out(),
+            Message::SignedOut(result) => self.signed_out(result),
             Message::Reading(sign_in, update) => {
                 if let Update::Saved { events, .. } = &update {
                     log_timing(events.len());
@@ -481,9 +478,23 @@ impl cosmic::Application for App {
                 self.reading.update(sign_in, update);
             }
             Message::DismissError => self.error = None,
-            Message::Show(view) => self.home = Home { view, panel: None },
+            Message::Show(view) => {
+                self.reading.people.close();
+                self.home = Home {
+                    view,
+                    ..Home::default()
+                };
+            }
             Message::Refresh => self.reading.refresh(),
-            Message::OpenAccount => self.home.panel = Some(Panel::Account),
+            Message::OpenAccount => {
+                self.reading.people.close();
+                self.open_panel(Panel::Account, widgets::account_button());
+            }
+            Message::OpenProfile(person, opener) => {
+                let Reading { reader, people, .. } = &mut self.reading;
+                people.open(reader.as_ref(), person);
+                self.open_panel(Panel::Profile(person), opener);
+            }
             Message::ClosePanel => return self.close_panel(),
         }
         Task::none()
@@ -491,21 +502,29 @@ impl cosmic::Application for App {
 }
 
 impl App {
-    /// Closes the open panel, if any, and puts keyboard focus back in the toolbar.
+    fn open_panel(&mut self, panel: Panel, opener: widget::Id) {
+        self.home.panel = Some(panel);
+        self.home.copied = false;
+        self.opener = Some(opener);
+    }
+
+    /// Closes the open panel, if any, and puts keyboard focus back on what opened it.
     fn close_panel(&mut self) -> Task<cosmic::Action<Message>> {
-        match self.home.panel.take() {
-            Some(Panel::Account) => widget::button::focus(widgets::account_button()),
-            None => Task::none(),
+        self.reading.people.close();
+        self.home.copied = false;
+        match (self.home.panel.take(), self.opener.take()) {
+            (Some(_), Some(opener)) => widget::button::focus(opener),
+            _ => Task::none(),
         }
     }
 
     fn loaded(&mut self, loaded: Loaded) -> Task<cosmic::Action<Message>> {
         match loaded {
             Loaded::NoSession => self.sign_out_locally(None),
-            Loaded::Session { npub, session } => {
+            Loaded::Session { user, session } => {
                 // Show the account straight away and reconnect behind it, so an
                 // offline signer does not hold up the app.
-                self.signed_in(npub, Link::Reconnecting, &session);
+                self.signed_in(user, Link::Reconnecting, &session);
                 return self.reconnect(Some(session));
             }
             Loaded::Discarded(error) | Loaded::KeyringFailed(error) => {
@@ -516,16 +535,45 @@ impl App {
     }
 
     /// Shows the account, starts reading and tells the applet.
-    fn signed_in(&mut self, npub: String, link: Link, session: &Session) {
-        publish_account(Some(npub.clone()));
-        self.show_home(npub, link, session.reader_settings());
+    fn signed_in(&mut self, user: PersonKey, link: Link, session: &Session) {
+        publish_account(Some(user.npub()));
+        self.show_home(user, link, session.reader_settings());
     }
 
     /// Shows the main window as it is after every sign-in, and starts reading.
-    fn show_home(&mut self, npub: String, link: Link, reader: Option<ReaderSettings>) {
+    fn show_home(&mut self, user: PersonKey, link: Link, reader: Option<ReaderSettings>) {
         self.reading.reset();
         self.home = Home::default();
-        self.account = Account::SignedIn { npub, link, reader };
+        self.opener = None;
+        self.account = Account::SignedIn { user, link, reader };
+    }
+
+    fn sign_out(&mut self) -> Task<cosmic::Action<Message>> {
+        self.stop_pending();
+        // A reconnect error means nothing on the sign-in page.
+        self.error = None;
+        let signer = match std::mem::replace(&mut self.account, Account::SigningOut) {
+            Account::SignedIn {
+                link: Link::Connected(signer),
+                ..
+            } => Some(signer),
+            _ => None,
+        };
+        self.end_session(signer)
+    }
+
+    /// Shows the sign-in page, with anything that could not be deleted.
+    fn signed_out(&mut self, result: Result<(), String>) {
+        self.account = Account::SignedOut;
+        if let Err(error) = result {
+            // Keep the reason the session ended, if there is one.
+            let reason = self
+                .error
+                .take()
+                .map(|e| format!("{e} "))
+                .unwrap_or_default();
+            self.error = Some(format!("{reason}{error}"));
+        }
     }
 
     /// Stops reading, then deletes the saved events and the session. The sign-in page shows
@@ -589,10 +637,10 @@ impl App {
         self.pending = None;
         match result {
             Ok(signed_in) => {
+                let SignedIn { signer, session } = signed_in;
                 self.error = None;
                 self.bunker_input = Typed::default();
-                let npub = signed_in.signer.npub();
-                self.signed_in(npub, Link::Connected(signed_in.signer), &signed_in.session);
+                self.signed_in(signer.user(), Link::Connected(signer), &session);
             }
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -779,8 +827,8 @@ async fn load_session(accounts: &Accounts) -> Loaded {
 async fn find_session() -> Loaded {
     match KeyringStore.load().await {
         Ok(Some(session)) => {
-            if let Some(npub) = session.npub() {
-                Loaded::Session { npub, session }
+            if let Some(user) = session.user() {
+                Loaded::Session { user, session }
             } else {
                 let _ = KeyringStore.clear().await;
                 Loaded::Discarded(SignInError::CorruptSession(
@@ -828,6 +876,7 @@ mod tests {
     use nodyn_core::session::MemoryStore;
 
     use super::*;
+    use crate::people;
 
     fn relay(address: &str, connection: Connection) -> RelayState {
         RelayState {
@@ -877,6 +926,12 @@ mod tests {
         assert_eq!(reading.relays, relays);
     }
 
+    const KEY: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
+
+    fn user() -> PersonKey {
+        PersonKey::from_hex(KEY).unwrap()
+    }
+
     fn signed_in() -> App {
         let mut app = App {
             core: cosmic::Core::default(),
@@ -890,9 +945,10 @@ mod tests {
             attempt: 0,
             reading: Reading::default(),
             home: Home::default(),
+            opener: None,
             accounts: Accounts::at("unused"),
         };
-        app.show_home("npub1".into(), Link::Offline, None);
+        app.show_home(user(), Link::Offline, None);
         app
     }
 
@@ -904,7 +960,7 @@ mod tests {
         let _ = app.update(Message::Show(View::Followers));
         let followers = Home {
             view: View::Followers,
-            panel: None,
+            ..Home::default()
         };
         assert_eq!(app.home, followers);
     }
@@ -928,11 +984,84 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_profile_returns_focus_to_what_opened_it() {
+        let mut app = signed_in();
+        let row = widget::Id::new("row");
+        let _ = app.update(Message::OpenProfile(user(), row.clone()));
+        assert_eq!(app.home.panel, Some(Panel::Profile(user())));
+        assert_eq!(app.opener, Some(row.clone()));
+        assert_eq!(app.on_escape().units(), 1);
+        assert_eq!((app.home.panel, &app.opener), (None, &None));
+
+        // Account can be opened over it, and then gets the focus.
+        let _ = app.update(Message::OpenProfile(user(), row));
+        let _ = app.update(Message::OpenAccount);
+        assert_eq!(app.opener, Some(widgets::account_button()));
+    }
+
+    #[test]
+    fn copy_gives_the_whole_npub_and_says_so_until_the_panel_changes() {
+        let mut app = signed_in();
+        let _ = app.update(Message::OpenAccount);
+        assert!(!app.home.copied);
+        let task = app.update(Message::CopyNpub(user()));
+        assert!(app.home.copied);
+        assert_eq!(copied(task), user().npub());
+        let _ = app.update(Message::ClosePanel);
+        let _ = app.update(Message::OpenAccount);
+        assert!(!app.home.copied);
+    }
+
+    /// The text that a task puts on the clipboard.
+    fn copied(task: Task<cosmic::Action<Message>>) -> String {
+        use cosmic::iced::runtime::{Action, clipboard, task::into_stream};
+        let mut actions = into_stream(task).unwrap();
+        match cosmic::iced::futures::executor::block_on(actions.next()) {
+            Some(Action::Clipboard(clipboard::Action::Write { contents, .. })) => contents,
+            _ => panic!("nothing was copied"),
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_forgets_everyone() {
+        let (_updates, reader) = people::tests::reader().await;
+        let request = request_newest(&reader)[0];
+        let mut app = signed_in();
+        let sign_in = app.reading.sign_in;
+        let found = || {
+            let events = vec![people::tests::event(user(), 0, 1, r#"{"name":"Mari"}"#)];
+            Message::Reading(sign_in, Update::Saved { request, events })
+        };
+        let _ = app.update(found());
+        assert!(app.reading.people.profile(user()).is_some());
+        app.show_home(user(), Link::Offline, None);
+        assert!(app.reading.people.profile(user()).is_none());
+        // Late, from the sign-in before.
+        let _ = app.update(found());
+        assert!(app.reading.people.profile(user()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_slow_profile_does_not_hold_up_refresh() {
+        let (_updates, reader) = people::tests::reader().await;
+        let mut app = signed_in();
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, Update::Started(reader)));
+        let _ = app.update(Message::OpenProfile(user(), widgets::account_button()));
+        for request in app.reading.unfinished.clone() {
+            let _ = app.update(Message::Reading(sign_in, Update::Finished(request)));
+        }
+        assert!(app.reading.unfinished.is_empty());
+        let _ = app.update(Message::Refresh);
+        assert_eq!(app.reading.unfinished.len(), 3);
+    }
+
+    #[test]
     fn each_sign_in_starts_at_the_notes() {
         let mut app = signed_in();
         let _ = app.update(Message::Show(View::Following));
         let _ = app.update(Message::OpenAccount);
-        app.show_home("npub1".into(), Link::Offline, None);
+        app.show_home(user(), Link::Offline, None);
         assert_eq!(app.home, Home::default());
     }
 
@@ -1003,8 +1132,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_waits_for_the_last_requests() {
-        let key = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
-        let settings = ReaderSettings::new(key, []).unwrap();
+        let settings = ReaderSettings::new(KEY, []).unwrap();
         let folder = tempfile::tempdir().unwrap();
         let mut updates = Box::pin(reader::read(settings, Accounts::at(folder.path())));
         let mut reading = Reading::default();
@@ -1029,8 +1157,7 @@ mod tests {
     /// Reads for real, from a relay address nothing listens on.
     #[tokio::test]
     async fn asks_for_the_users_events_when_reading_starts() {
-        let key = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
-        let settings = ReaderSettings::new(key, []).unwrap();
+        let settings = ReaderSettings::new(KEY, []).unwrap();
         let folder = tempfile::tempdir().unwrap();
         let accounts = Accounts::at(folder.path().join("accounts"));
         let mut reading = Reading::default();

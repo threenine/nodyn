@@ -2,9 +2,11 @@
 
 use cosmic::iced::{Alignment, Background, Length};
 use cosmic::prelude::*;
-use cosmic::widget::{self, Id, button, icon};
+use cosmic::widget::{self, Id, button};
 
-use super::card;
+use nodyn_core::profile::PersonKey;
+
+use super::{avatar, card};
 use crate::app::Message;
 use crate::theme::colours;
 use crate::views::{Home, Panel, View};
@@ -22,12 +24,13 @@ pub fn account_button() -> Id {
 }
 
 /// `height` is the space available. The items scroll if they need more.
-pub fn toolbar<'a>(home: Home, wide: bool, height: f32) -> Element<'a, Message> {
+pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Element<'a, Message> {
     // Less at the sides when narrow, or the focus ring touches the longest labels.
     let (width, sides) = if wide { (88.0, PADDING) } else { (76.0, 4.0) };
     let view = |view: View, id, svg| {
-        let current = home.panel.is_none() && home.view == view;
-        item(view.name(), id, svg, current, Message::Show(view))
+        // A profile opens from the view, which is still where the user is.
+        let current = home.panel != Some(Panel::Account) && home.view == view;
+        item(view.name(), id, icon(svg), current, Message::Show(view))
     };
     let items = widget::Column::new()
         .spacing(SPACING)
@@ -52,14 +55,16 @@ pub fn toolbar<'a>(home: Home, wide: bool, height: f32) -> Element<'a, Message> 
         .push(item(
             "Refresh",
             Id::new("toolbar-refresh"),
-            include_bytes!("../../../../resources/icons/toolbar/refresh.svg"),
+            icon(include_bytes!(
+                "../../../../resources/icons/toolbar/refresh.svg"
+            )),
             false,
             Message::Refresh,
         ))
         .push(item(
             "Account",
             account_button(),
-            include_bytes!("../../../../resources/icons/toolbar/account.svg"),
+            avatar(user, 32.0, true),
             home.panel == Some(Panel::Account),
             Message::OpenAccount,
         ));
@@ -68,10 +73,16 @@ pub fn toolbar<'a>(home: Home, wide: bool, height: f32) -> Element<'a, Message> 
         .into()
 }
 
+fn icon<'a>(svg: &'static [u8]) -> Element<'a, Message> {
+    // Symbolic, so it takes the button's colour.
+    let icon = widget::icon::from_svg_bytes(svg).symbolic(true);
+    icon.icon().size(20).into()
+}
+
 fn item<'a>(
     label: &'a str,
     id: Id,
-    svg: &'static [u8],
+    picture: Element<'a, Message>,
     current: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
@@ -82,8 +93,7 @@ fn item<'a>(
     let content = widget::Column::new()
         .spacing(4)
         .align_x(Alignment::Center)
-        // Symbolic, so it takes the button's colour.
-        .push(icon::from_svg_bytes(svg).symbolic(true).icon().size(20))
+        .push(picture)
         .push(text);
     button::custom(
         widget::container(content)

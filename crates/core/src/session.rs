@@ -30,14 +30,12 @@ pub struct Session {
 }
 
 impl Session {
-    /// The signed-in user's `npub`, so the app can show who is signed in even when
-    /// the signer cannot be reached.
+    /// The signed-in user, so the app can show who that is even when the signer cannot be
+    /// reached. `None` if the saved key is invalid.
+    #[cfg(feature = "reader")]
     #[must_use]
-    pub fn npub(&self) -> Option<String> {
-        use nostr::prelude::{PublicKey, ToBech32};
-        PublicKey::from_hex(&self.user_public_key)
-            .ok()
-            .and_then(|pk| pk.to_bech32().ok())
+    pub fn user(&self) -> Option<crate::profile::PersonKey> {
+        crate::profile::PersonKey::from_hex(&self.user_public_key)
     }
 
     /// The signed-in user's public key, hex.
@@ -226,11 +224,15 @@ mod tests {
         assert_eq!(session.reader_settings(), None);
     }
 
+    #[cfg(feature = "reader")]
     #[test]
-    fn npub_from_saved_public_key() {
+    fn user_from_saved_public_key() {
         assert_eq!(
-            sample().npub().as_deref(),
-            Some("npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m")
+            sample().user().unwrap().npub(),
+            "npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m"
         );
+        let mut session = sample();
+        session.user_public_key = "not a key".into();
+        assert_eq!(session.user(), None);
     }
 }

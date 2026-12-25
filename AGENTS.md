@@ -27,8 +27,15 @@ architecture or branch work.
   they are in it. The user chooses the relays for QR code sign-in
   (`nodyn_core::sign_in_relays`); the suggested ones are only a starting point and are never
   used until the user accepts them. A pasted `bunker://` link brings its own. Leave the SDK's gossip option off, because it connects to other relays.
+- Other people's events (`About::FromPeople`) also come only from the relays in the user's
+  list. Never contact the relays those people use.
 - No `nostr`, `nostr-sdk` or `nostr-sqlite` type may appear in the public API of
-  `nodyn_core::reader` or `nodyn_core::store`.
+  `nodyn_core::reader`, `nodyn_core::store` or `nodyn_core::profile`.
+- Profiles are read-only: they are changed in the user's signer app. `Profile` leaves out
+  `picture`, `banner` and `website`, so no view can load an address someone else chose. Never
+  mark a NIP-05 identifier as verified.
+- Text other people wrote goes through `nodyn_core::profile` (`Profile` or `note_text`) before it
+  is shown. Changing `profile/avatar.rs` gives everyone a new avatar.
 - `nodyn_core::store` keeps the user's events in
   `~/.local/share/io.threenine.Nodyn/accounts/<public key>/events.sqlite3`. Only the reader's
   recorder task opens it, and only `Accounts::remove_all_except` deletes it, after it is closed.
