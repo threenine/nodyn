@@ -1,6 +1,7 @@
 //! What the window shows.
 
 mod account;
+mod checking;
 mod home;
 mod notes;
 mod people;
@@ -10,6 +11,7 @@ mod sign_in;
 
 pub use account::UserRelays;
 use account::account;
+use checking::{Below, Reach, Signer};
 pub use home::{Home, Known, Panel, View, home};
 pub use notes::list_id as notes_list_id;
 use notes::notes;

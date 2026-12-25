@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey};
+use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp};
 use nostr_database::error::{Error, ErrorKind};
 use nostr_database::{NostrDatabase, RejectedReason, SaveEventStatus};
 use nostr_sqlite::store::NostrSqlite;
@@ -16,6 +16,8 @@ use tokio::sync::OwnedMutexGuard;
 use super::{Accounts, remove_database};
 
 const FILE_NAME: &str = "events.sqlite3";
+/// Holds the Unix time when notes were last looked for.
+const CHECKED_FILE: &str = "checked";
 
 /// How many event IDs to put in one query. `SQLite` limits how many values one can hold.
 const IDS_PER_QUERY: usize = 500;
@@ -113,6 +115,22 @@ impl Database {
     pub async fn relay_list(&mut self) -> Option<Event> {
         let filter = Filter::new().author(self.user).kind(Kind::RelayList);
         self.find(filter.limit(1)).await.into_iter().next()
+    }
+
+    /// When notes were last looked for, as a Unix time. `None` if that is not known.
+    pub async fn last_checked(&self) -> Option<u64> {
+        let file = self.folder.as_ref()?.join(CHECKED_FILE);
+        let time = tokio::fs::read_to_string(file).await.ok()?;
+        let time: u64 = time.trim().parse().ok()?;
+        // A time in the future means the clock was wrong.
+        (time <= Timestamp::now().as_secs()).then_some(time)
+    }
+
+    pub async fn save_checked(&self, time: u64) {
+        let Some(folder) = &self.folder else { return };
+        if let Err(error) = tokio::fs::write(folder.join(CHECKED_FILE), time.to_string()).await {
+            eprintln!("nodyn: could not save when notes were last looked for: {error}");
+        }
     }
 
     /// The user's own profile, notes, follow list, deletions and relay list, and anyone's

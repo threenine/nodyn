@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::future::join_all;
 use futures::stream::{self, FuturesUnordered};
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use nostr::prelude::{
     Event as NostrEvent, Filter, Kind, PublicKey, RelayMessage, RelayUrl, SubscriptionId, Timestamp,
 };
@@ -95,65 +96,122 @@ async fn run(
     };
     let (recorder, saved) = Recorder::start(accounts, user, updates).await;
 
-    let listed = saved.as_ref().map(relay_list::parse).unwrap_or_default();
-    let mut source = if listed.is_empty() {
+    let saved_relays = saved.as_ref().map(relay_list::parse).unwrap_or_default();
+    let source = if saved_relays.is_empty() {
         Source::Unknown(Vec::new())
     } else {
-        Source::Relays(Serving::start(listed.clone(), timeouts, &recorder).await)
+        Source::Relays(Serving::start(saved_relays, timeouts, &recorder).await)
     };
-    let lookup = find_list(user, &settings.sign_in_relays, source.relays(), timeouts);
-    tokio::pin!(lookup);
-    let mut looking = true;
+    let mut reading = Reading {
+        user,
+        timeouts,
+        recorder,
+        list: saved,
+        source,
+        any_answered: false,
+    };
+    let find = |connected| find_list(user, &settings.sign_in_relays, connected, timeouts).boxed();
+    let mut lookup = Some(find(reading.source.relays()));
 
     loop {
+        // Not polled unless there is a lookup.
+        let found = async {
+            match &mut lookup {
+                Some(lookup) => lookup.await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            Some((id, ask)) = requests.recv() => match ask {
-                Ask::Events(request) => {
-                    let filter = filter(user, &request);
-                    recorder.begin(id, filter.clone());
-                    let asked = Asked::from(&request.about);
-                    source.ask(id, Work::Events(asked, filter), &recorder);
-                }
-                Ask::Saved(kinds) => {
-                    recorder.begin(id, saved_filter(user, &kinds));
-                    recorder.record(Record::Asked { id, relays: 0 });
-                }
-                Ask::Followers => {
-                    recorder.begin_followers(id);
-                    source.ask(id, Work::Followers(user), &recorder);
-                }
-            },
-            found = &mut lookup, if looking => {
-                looking = false;
-                let choice =
-                    relay_list::choose(found.lists, found.any_answered, saved.as_ref());
-                let (list, next) = match choice {
-                    Choice::Saved => continue,
-                    Choice::New(list, relays) => (Some(list), Ok(relays)),
-                    Choice::Nothing(list, reason) => (list, Err(reason)),
-                };
-                if let Some(list) = list {
-                    recorder.record(Record::RelayList(Box::new(list)));
-                }
-                if next.as_ref().is_ok_and(|relays| *relays == listed) {
-                    continue;
-                }
-                let waiting = source.stop().await;
-                source = match next {
-                    Ok(relays) => {
-                        Source::Relays(Serving::start(relays, timeouts, &recorder).await)
-                    }
-                    Err(reason) => {
-                        recorder.record(Record::Unavailable(reason));
-                        Source::Unavailable
-                    }
-                };
-                for (id, work) in waiting {
-                    source.ask(id, work, &recorder);
+            Some((id, ask)) = requests.recv() => {
+                let reconnect = matches!(ask, Ask::Reconnect);
+                reading.ask(id, ask).await;
+                if reconnect && lookup.is_none() && reading.needs_lookup() {
+                    lookup = Some(find(reading.source.relays()));
                 }
             }
-            // The app dropped its last `Reader`. Keep reporting relay state until it stops us.
-            else => return std::future::pending::<()>().await,
+            found = found => {
+                lookup = None;
+                reading.found(found).await;
+            }
+        }
+    }
+}
+
+/// What is being read from, and what to do about each ask.
+struct Reading {
+    user: PublicKey,
+    timeouts: Timeouts,
+    recorder: Recorder,
+    /// The user's newest relay list.
+    list: Option<NostrEvent>,
+    source: Source,
+    /// Whether any relay answered the last time that list was looked for.
+    any_answered: bool,
+}
+
+impl Reading {
+    async fn ask(&mut self, id: RequestId, ask: Ask) {
+        let recorder = &self.recorder;
+        match ask {
+            Ask::Events(request) => {
+                let filter = filter(self.user, &request);
+                recorder.begin(id, filter.clone());
+                let asked = Asked::from(&request.about);
+                self.source.ask(id, Work::Events(asked, filter), recorder);
+            }
+            Ask::Saved(kinds) => {
+                recorder.begin(id, saved_filter(self.user, &kinds));
+                recorder.record(Record::Asked { id, relays: 0 });
+            }
+            Ask::Followers => {
+                recorder.begin_followers(id);
+                self.source.ask(id, Work::Followers(self.user), recorder);
+            }
+            Ask::Reconnect => match &mut self.source {
+                Source::Relays(serving) => serving.reconnect(self.timeouts).await,
+                Source::Unavailable => self.source = Source::Unknown(Vec::new()),
+                Source::Unknown(_) => {}
+            },
+            Ask::SaveChecked(time) => recorder.record(Record::Checked(time)),
+        }
+    }
+
+    /// Whether to look for the relay list again when the user tries again.
+    fn needs_lookup(&self) -> bool {
+        !self.any_answered || !matches!(self.source, Source::Relays(_))
+    }
+
+    /// Reads from the relays in the list that a lookup found, if it is a newer one.
+    async fn found(&mut self, found: Found) {
+        self.any_answered = found.any_answered;
+        let choice = relay_list::choose(found.lists, found.any_answered, self.list.as_ref());
+        let (list, next) = match choice {
+            Choice::Saved => return,
+            Choice::New(list, relays) => (Some(list), Ok(relays)),
+            Choice::Nothing(list, reason) => (list, Err(reason)),
+        };
+        if let Some(list) = list {
+            self.recorder
+                .record(Record::RelayList(Box::new(list.clone())));
+            self.list = Some(list);
+        }
+        if let (Ok(relays), Source::Relays(serving)) = (&next, &self.source)
+            && serving.reads_from(relays)
+        {
+            return;
+        }
+        let waiting = self.source.stop().await;
+        self.source = match next {
+            Ok(relays) => {
+                Source::Relays(Serving::start(relays, self.timeouts, &self.recorder).await)
+            }
+            Err(reason) => {
+                self.recorder.record(Record::Unavailable(reason));
+                Source::Unavailable
+            }
+        };
+        for (id, work) in waiting {
+            self.source.ask(id, work, &self.recorder);
         }
     }
 }
@@ -221,7 +279,7 @@ impl Source {
     /// The relays being read from.
     fn relays(&self) -> Vec<Relay> {
         match self {
-            Self::Relays(serving) => serving.connections.relays.clone(),
+            Self::Relays(serving) => serving.handles(),
             _ => Vec::new(),
         }
     }
@@ -290,11 +348,28 @@ async fn find_list(
 
 /// Reading from the relays in the user's list. Dropping it disconnects from them.
 struct Serving {
-    /// Each relay's role, and the way to give it a job.
-    relays: Vec<(RelayRole, UnboundedSender<Job>)>,
+    relays: Vec<Served>,
     /// One task per relay, so none can hold up another, and one per search for followers.
     tasks: JoinSet<()>,
-    connections: Connections,
+}
+
+/// One relay being read from.
+struct Served {
+    address: RelayAddress,
+    role: RelayRole,
+    /// The way to give its task something to do.
+    orders: UnboundedSender<Order>,
+    /// Holds only this relay, so that it can be replaced without touching the others.
+    connection: Connections,
+    /// Whether its last answer never came, although it looked connected.
+    is_silent: Arc<AtomicBool>,
+}
+
+/// Something for a relay's task to do.
+pub(super) enum Order {
+    Fetch(Box<Job>),
+    /// Use this new connection from now on.
+    Use(Box<Relay>, Notifications),
 }
 
 impl Serving {
@@ -304,8 +379,6 @@ impl Serving {
         timeouts: Timeouts,
         recorder: &Recorder,
     ) -> Self {
-        let addresses: Vec<RelayAddress> = listed.iter().map(|(a, _)| a.clone()).collect();
-        let connections = Connections::new(&addresses, timeouts).await;
         let states: Vec<RelayState> = listed
             .into_iter()
             .map(|(address, role)| RelayState {
@@ -320,24 +393,69 @@ impl Serving {
 
         let mut tasks = JoinSet::new();
         let mut relays = Vec::new();
-        for (relay, state) in connections.relays.iter().zip(states) {
-            let (jobs, receiver) = mpsc::unbounded_channel();
-            relays.push((state.role, jobs));
-            tasks.spawn(serve_relay(
-                relay.clone(),
+        for state in states {
+            let address = state.address.clone();
+            let connection = Connections::new(std::slice::from_ref(&address), timeouts).await;
+            let Some(relay) = connection.relays.first().cloned() else {
+                // Not reachable: see `Connections::new`.
+                continue;
+            };
+            let (orders, receiver) = mpsc::unbounded_channel();
+            let is_silent = Arc::new(AtomicBool::new(false));
+            let role = state.role;
+            let serve = ServeRelay {
                 // Subscribed before connecting, so no change is missed.
-                relay.notifications(),
+                notifications: relay.notifications(),
+                relay,
                 state,
-                timeouts,
-                receiver,
-                recorder.records.clone(),
-            ));
+                is_silent: is_silent.clone(),
+                answer_timeout: timeouts.answer,
+                records: recorder.records.clone(),
+            };
+            tasks.spawn(serve.run(receiver));
+            connection.connect();
+            relays.push(Served {
+                address,
+                role,
+                orders,
+                connection,
+                is_silent,
+            });
         }
-        connections.connect();
-        Self {
-            relays,
-            tasks,
-            connections,
+        Self { relays, tasks }
+    }
+
+    /// Whether these are the relays it reads from.
+    fn reads_from(&self, relays: &[(RelayAddress, RelayRole)]) -> bool {
+        let own = self.relays.iter().map(|r| (&r.address, r.role));
+        own.eq(relays.iter().map(|(address, role)| (address, *role)))
+    }
+
+    fn handles(&self) -> Vec<Relay> {
+        let relays = self.relays.iter();
+        relays.flat_map(|r| r.connection.relays.clone()).collect()
+    }
+
+    /// Replaces the connection to each relay that has dropped or gone silent. The SDK has no way
+    /// to try again sooner than it had planned, which can be a minute away.
+    async fn reconnect(&mut self, timeouts: Timeouts) {
+        for served in &mut self.relays {
+            let has_dropped = served
+                .connection
+                .relays
+                .iter()
+                .any(|relay| connection(relay.status()) == Connection::Disconnected);
+            if !served.is_silent.swap(false, Ordering::Relaxed) && !has_dropped {
+                continue;
+            }
+            let new = Connections::new(std::slice::from_ref(&served.address), timeouts).await;
+            if let Some(relay) = new.relays.first() {
+                let order = Order::Use(Box::new(relay.clone()), relay.notifications());
+                let _ = served.orders.send(order);
+            }
+            // Closes the old one, so the relay never keeps two.
+            served.connection = new;
+            served.connection.connect();
         }
     }
 
@@ -346,29 +464,28 @@ impl Serving {
         let relays: Vec<_> = self
             .relays
             .iter()
-            .filter(|(role, _)| asked.includes(*role))
+            .filter(|relay| asked.includes(relay.role))
             .collect();
         recorder.record(Record::Asked {
             id,
             relays: relays.len(),
         });
-        for (_, jobs) in relays {
-            let _ = jobs.send(Job {
+        for relay in relays {
+            let _ = relay.orders.send(Order::Fetch(Box::new(Job {
                 id,
                 filter: filter.clone(),
                 lists: None,
-            });
+            })));
         }
     }
 
     fn find_followers(&mut self, id: RequestId, user: PublicKey, recorder: &Recorder) {
         // Finishes early if these relays are no longer read from.
         recorder.record(Record::Asked { id, relays: 1 });
-        let relays = self.relays.iter().zip(&self.connections.relays);
-        let places = relays.map(|((role, jobs), relay)| Place {
-            address: RelayAddress(relay.url().clone()),
-            role: *role,
-            jobs: jobs.clone(),
+        let places = self.relays.iter().map(|relay| Place {
+            address: relay.address.clone(),
+            role: relay.role,
+            jobs: relay.orders.clone(),
         });
         let search = Search {
             id,
@@ -447,14 +564,14 @@ impl Job {
     /// Runs this job on one relay, passing on each event it returns.
     async fn run(
         self,
-        relay: &Relay,
+        relay: Relay,
         answer_timeout: Duration,
         records: &UnboundedSender<Record>,
     ) -> Answer {
         let Self { id, filter, lists } = self;
         if let Some(ForLists { user, reply }) = lists {
             let mut lists = Vec::new();
-            let result = fetch(relay, filter, answer_timeout, |event| {
+            let result = fetch(&relay, filter, answer_timeout, |event| {
                 let person = PersonKey::from_nostr(event.pubkey);
                 lists.push((person, FollowList::read(&event, &user)));
             })
@@ -468,7 +585,7 @@ impl Job {
             };
         }
         let mut oldest: Option<u64> = None;
-        let result = fetch(relay, filter, answer_timeout, |event| {
+        let result = fetch(&relay, filter, answer_timeout, |event| {
             let made = event.created_at.as_secs();
             oldest = Some(oldest.map_or(made, |oldest| oldest.min(made)));
             let _ = records.send(Record::Event {
@@ -487,50 +604,77 @@ impl Job {
 }
 
 /// Looks after one relay: reports its connection and runs its jobs side by side.
-async fn serve_relay(
+struct ServeRelay {
     relay: Relay,
-    mut notifications: Notifications,
-    mut state: RelayState,
-    timeouts: Timeouts,
-    mut jobs: UnboundedReceiver<Job>,
+    notifications: Notifications,
+    state: RelayState,
+    is_silent: Arc<AtomicBool>,
+    answer_timeout: Duration,
     records: UnboundedSender<Record>,
-) {
-    let mut running = FuturesUnordered::new();
-    loop {
-        tokio::select! {
-            Some(job) = jobs.recv() => {
-                running.push(job.run(&relay, timeouts.answer, &records));
-            }
-            Some(notification) = notifications.next() => {
-                if let RelayNotification::RelayStatus { status } = notification {
-                    let connection = connection(status);
-                    if state.connection != connection {
-                        state.connection = connection;
-                        let _ = records.send(Record::Relay(state.clone()));
+}
+
+impl ServeRelay {
+    async fn run(mut self, mut orders: UnboundedReceiver<Order>) {
+        let records = self.records.clone();
+        let mut running = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                Some(order) = orders.recv() => match order {
+                    Order::Fetch(job) => {
+                        running.push(job.run(self.relay.clone(), self.answer_timeout, &records));
+                    }
+                    Order::Use(relay, notifications) => {
+                        // What is still running on the old one fails when that closes.
+                        self.relay = *relay;
+                        self.notifications = notifications;
+                        self.connection_is(Connection::Connecting);
+                    }
+                },
+                Some(notification) = self.notifications.next() => {
+                    if let RelayNotification::RelayStatus { status } = notification {
+                        self.connection_is(connection(status));
                     }
                 }
+                Some(answer) = running.next() => self.answered(answer),
+                else => break,
             }
-            Some(Answer { id, result, oldest, is_step }) = running.next() => {
-                match &result {
-                    Ok(count) => {
-                        state.results += count;
-                        state.failure = None;
-                    }
-                    Err(failure) => state.failure = Some(failure.clone()),
-                }
-                if is_step {
-                    let _ = records.send(Record::Relay(state.clone()));
-                    continue;
-                }
-                let _ = records.send(Record::Answered {
-                    id,
-                    state: state.clone(),
-                    result,
-                    oldest,
-                });
-            }
-            else => break,
         }
+    }
+
+    fn connection_is(&mut self, connection: Connection) {
+        if self.state.connection != connection {
+            self.state.connection = connection;
+            let _ = self.records.send(Record::Relay(self.state.clone()));
+        }
+    }
+
+    fn answered(&mut self, answer: Answer) {
+        let Answer {
+            id,
+            result,
+            oldest,
+            is_step,
+        } = answer;
+        let is_silent = matches!(result, Err(RelayFailure::TimedOut));
+        self.is_silent.store(is_silent, Ordering::Relaxed);
+        match &result {
+            Ok(count) => {
+                self.state.results += count;
+                self.state.failure = None;
+            }
+            Err(failure) => self.state.failure = Some(failure.clone()),
+        }
+        let state = self.state.clone();
+        let _ = self.records.send(if is_step {
+            Record::Relay(state)
+        } else {
+            Record::Answered {
+                id,
+                state,
+                result,
+                oldest,
+            }
+        });
     }
 }
 

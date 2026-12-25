@@ -47,6 +47,8 @@ pub(super) enum Record {
     KnownFollowers(oneshot::Sender<Known>),
     /// A search for followers is over.
     FollowersDone(RequestId),
+    /// When notes were last looked for, to save.
+    Checked(u64),
     /// A newer relay list to save.
     RelayList(Box<NostrEvent>),
     /// Reading starts on these relays. Relays asked before now will not answer.
@@ -83,6 +85,9 @@ impl Recorder {
         // database is never deleted while SQLite is still using it.
         tokio::spawn(async move {
             let mut database = Database::open(&accounts, user).await;
+            if let Some(time) = database.last_checked().await {
+                let _ = updates.send(Update::LastChecked(time));
+            }
             let _ = list_sender.send(database.relay_list().await);
             let followers = Followers::open(database.folder()).await;
             let mut recording = Recording {
@@ -245,6 +250,7 @@ impl Recording {
                     self.send(Update::Finished(id));
                 }
             }
+            Record::Checked(time) => self.database.save_checked(time).await,
             Record::RelayList(list) => {
                 self.save(&list).await;
             }

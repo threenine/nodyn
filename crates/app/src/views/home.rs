@@ -8,8 +8,11 @@ use cosmic::widget;
 use nodyn_core::profile::PersonKey;
 
 use super::people::Summary;
-use super::{List, UserRelays, account, notes, people, people_panel, profile, relation};
+use super::{
+    List, Reach, Signer, UserRelays, account, notes, people, people_panel, profile, relation,
+};
 use crate::app::{Link, Message};
+use crate::checking::Checking;
 use crate::followers::{Followers, Status};
 use crate::follows::{Follows, Nobody};
 use crate::notes::Notes;
@@ -79,6 +82,7 @@ pub struct Known<'a> {
     pub follows: &'a Follows,
     pub followers: &'a Followers,
     pub relays: UserRelays<'a>,
+    pub checking: &'a Checking,
 }
 
 /// The whole window below the header. `error` shows above the main area, or above the panel
@@ -95,8 +99,19 @@ pub fn home<'a>(
         notes,
         follows,
         followers,
-        ..
+        relays,
+        checking,
     } = known;
+    let reach = Reach {
+        checking,
+        relays: relays.listed,
+        signer: if home.panel == Some(Panel::Account) {
+            // It says the same there.
+            Signer::Quiet
+        } else {
+            link.into()
+        },
+    };
     // Measures the space rather than using libcosmic's window width, which is not adjusted
     // for `COSMIC_SCALE`.
     widget::responsive(move |size| {
@@ -131,10 +146,12 @@ pub fn home<'a>(
             size.width - toolbar_width(wide) - GAP
         };
         let main_area = || match home.view {
-            View::Notes => card(self::notes(notes, people, main_width)),
+            View::Notes => card(self::notes(notes, people, reach, main_width)),
             View::Following => {
                 let summary = about_following(follows);
-                card(self::people(following, summary, selected, main_width))
+                card(self::people(
+                    following, summary, selected, reach, main_width,
+                ))
             }
             View::Followers => {
                 let summary = about_followers(followers);
@@ -142,6 +159,7 @@ pub fn home<'a>(
                     followed_by,
                     summary,
                     selected,
+                    reach,
                     main_width,
                 )))
             }

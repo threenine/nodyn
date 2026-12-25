@@ -384,6 +384,11 @@ impl Notes {
         self.changed();
     }
 
+    /// Whether the user has neither notes nor replies, as far as is known.
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
     /// Whether more notes may be on their way.
     pub fn is_looking(&self) -> bool {
         self.saved.is_some() || self.newest.is_some() || self.page.is_some()

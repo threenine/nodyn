@@ -7,9 +7,12 @@ use cosmic::iced::core::widget::operation::focusable;
 use cosmic::iced::{Point, Rectangle, Size, mouse};
 use cosmic::iced::{event::Event as Input, mouse::Button};
 use iced_test::simulator::{Simulator, click};
-use nodyn_core::reader::Event;
+use nodyn_core::reader::{Connection, Event, RelayFailure, RelayRole, RelayState, Unavailable};
 
+use super::super::Signer;
 use super::*;
+use crate::checking::tests::{self as checking, refused, relay, with_saved, write_relays};
+use crate::checking::{Checking, Problem};
 use crate::notes::tests::{event, named, person, reply, with};
 use crate::people::tests::reader;
 use crate::theme::brand;
@@ -22,6 +25,9 @@ const USUAL: Size = Size::new(640.0, 700.0);
 struct Diary {
     notes: Notes,
     people: People,
+    checking: Checking,
+    relays: Vec<RelayState>,
+    signer: Signer,
     width: f32,
 }
 
@@ -30,13 +36,21 @@ impl Diary {
         let diary = Self {
             notes: with(events),
             people: People::default(),
+            checking: Checking::default(),
+            relays: Vec::new(),
+            signer: Signer::Quiet,
             width: size.width,
         };
         (diary, Screen::new(size))
     }
 
     fn view(&self) -> Element<'_, Message> {
-        notes(&self.notes, &self.people, self.width)
+        let reach = Reach {
+            checking: &self.checking,
+            relays: &self.relays,
+            signer: self.signer,
+        };
+        notes(&self.notes, &self.people, reach, self.width)
     }
 }
 
@@ -62,14 +76,25 @@ fn a_note_shows_its_day_time_and_text() {
     }
 }
 
-#[test]
-fn an_empty_list_says_why() {
-    let (mut diary, mut screen) = Diary::new(USUAL, &[]);
-    assert!(screen.text(diary.view(), "No notes to show yet.").is_some());
-    diary.notes = with(&[event(1, NOON, "Frost")]);
+#[tokio::test]
+async fn an_empty_tab_says_why() {
+    let (mut diary, mut screen) = Diary::new(USUAL, &[event(1, NOON, "Frost")]);
     diary.notes.show(Tab::Replies);
-    let none = "No replies to show yet.";
-    assert!(screen.text(diary.view(), none).is_some());
+    diary.relays = write_relays(2);
+    let failed = || Err(RelayFailure::Unreachable);
+    for (answers, text) in [
+        ([Ok(0), Ok(0)], "No replies to show yet."),
+        ([Ok(0), failed()], "No replies found so far."),
+        ([failed(), failed()], "No replies found so far."),
+    ] {
+        diary.checking = checking::finished(&diary.relays, &answers, None).await;
+        assert!(screen.text(diary.view(), text).is_some(), "{answers:?}");
+        // The other tab has something.
+        assert!(screen.text(diary.view(), "Replies").is_some());
+        checking::again(&mut diary.checking).await;
+        let looking = "Looking for your replies…";
+        assert!(screen.text(diary.view(), looking).is_some());
+    }
     diary.notes.show(Tab::Notes);
     diary.notes.search(" Snow ".into());
     let nothing = "Nothing matches “Snow”. Search covers the notes saved on this computer.";
@@ -338,4 +363,275 @@ fn time_scrolling_thousands_of_notes() {
     screen.size.width = 500.0;
     screen.events(diary.view(), []);
     eprintln!("resize: {:?}", start.elapsed());
+}
+
+/// With no notes, after a check with these answers.
+async fn without_notes(
+    size: Size,
+    relays: Vec<RelayState>,
+    answers: &[checking::Answered],
+    unavailable: Option<Unavailable>,
+) -> (Diary, Screen) {
+    let (mut diary, screen) = Diary::new(size, &[]);
+    diary.checking = checking::finished(&relays, answers, unavailable).await;
+    diary.relays = relays;
+    (diary, screen)
+}
+
+const EMPTY: &str = "No notes on your relays yet";
+const SIGNER: &str = "Your signer cannot be reached, so Nodyn cannot sign. Reading still works.";
+const OFFLINE: &str = "Your relays and your signer could not be reached";
+const SAVED: &str = "These notes were saved on this computer.";
+
+/// What pressing a button sends.
+fn press(diary: &Diary, size: Size, text: &str) -> Vec<Message> {
+    let mut ui: Simulator<'_, Message, cosmic::Theme, cosmic::Renderer> =
+        Simulator::with_size(settings(), size, diary.view());
+    ui.click(label(text)).unwrap();
+    ui.into_messages()
+        .filter(|message| !matches!(message, Message::NotesSeen(_)))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_first_load_shows_each_relay_until_a_note_arrives() {
+    for size in [SMALLEST, USUAL] {
+        let (mut diary, mut screen) = Diary::new(size, &[]);
+        diary.relays = write_relays(5);
+        diary.relays[0].connection = Connection::Connecting;
+        diary.relays.rotate_left(1);
+        diary
+            .relays
+            .push(relay("read", RelayRole::Read, Connection::Connected));
+        let failed = Err(RelayFailure::Unreachable);
+        let answers = [Ok(0), failed, Err(RelayFailure::TimedOut), refused()];
+        diary.checking = checking::running(&diary.relays, &answers).await;
+        for text in [
+            "Checking 5 relays",
+            "a.example",
+            "Connecting",
+            "Checked",
+            "Could not be reached",
+            "Did not answer",
+            "Refused",
+        ] {
+            assert!(screen.text(diary.view(), text).is_some(), "{text}");
+        }
+        // Not asked for notes, a relay's own words, and what is not known yet.
+        for text in ["read.example", "Visit evil.example", EMPTY, "Replies"] {
+            assert!(screen.text(diary.view(), text).is_none(), "{text}");
+        }
+        let right = size.width - f32::from(PADDING) + 1.0;
+        for text in ["Could not be reached", "a.example"] {
+            let bounds = screen.text(diary.view(), text).unwrap();
+            assert!(bounds.x + bounds.width <= right, "{text}: {bounds:?}");
+        }
+
+        diary.notes = with(&[event(1, NOON, "Frost")]);
+        assert!(screen.text(diary.view(), "a.example").is_none());
+        assert!(screen.text(diary.view(), "Frost").is_some());
+        assert!(screen.text(diary.view(), "Checking 5 relays").is_some());
+    }
+}
+
+#[tokio::test]
+async fn the_first_load_is_only_for_when_nothing_is_saved() {
+    let (mut diary, mut screen) = Diary::new(USUAL, &[]);
+    // The relay list has not been found.
+    diary.checking = checking::running(&[], &[]).await;
+    assert!(
+        screen
+            .text(diary.view(), "Looking for your relays")
+            .is_some()
+    );
+    let first = "Notes appear as they arrive. Next time they load from this computer first.";
+    assert!(screen.text(diary.view(), first).is_some());
+    with_saved(&mut diary.checking);
+    assert!(screen.text(diary.view(), first).is_none());
+    assert!(
+        screen
+            .text(diary.view(), "Looking for your notes…")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn having_no_notes_is_explained() {
+    let failed = || Err(RelayFailure::Unreachable);
+    let read_only = vec![relay("a", RelayRole::Read, Connection::Connected)];
+    for (relays, answers, unavailable, text, button) in [
+        (
+            write_relays(2),
+            vec![Ok(0), Ok(0)],
+            None,
+            EMPTY,
+            "View your relays",
+        ),
+        (
+            write_relays(2),
+            vec![Ok(0), failed()],
+            None,
+            "1 of your 2 relays answered, without any notes signed by your key. There may be \
+             some on the others.",
+            "Try again",
+        ),
+        (
+            write_relays(2),
+            vec![failed(), failed()],
+            None,
+            "Your relays could not be reached",
+            "Try again",
+        ),
+        (
+            write_relays(1),
+            vec![refused()],
+            None,
+            "Your relays refused to send your notes",
+            "Try again",
+        ),
+        (
+            read_only,
+            vec![],
+            None,
+            "None of your relays are for your own notes",
+            "View your relays",
+        ),
+        (
+            vec![],
+            vec![],
+            Some(Unavailable::NoRelayList),
+            "Nodyn could not find any relays for your profile",
+            "Try again",
+        ),
+        (
+            vec![],
+            vec![],
+            Some(Unavailable::NoUsableRelays),
+            "Your relay list has no address in it that Nodyn can use",
+            "Try again",
+        ),
+        (
+            vec![],
+            vec![],
+            Some(Unavailable::SignInRelaysUnreachable),
+            "Nodyn could not look for your relays",
+            "Try again",
+        ),
+    ] {
+        let is_empty = text == EMPTY;
+        let tall = Size::new(SMALLEST.width, 700.0);
+        for size in [tall, USUAL] {
+            let (mut diary, mut screen) =
+                without_notes(size, relays.clone(), &answers, unavailable).await;
+            let found = screen.text(diary.view(), text).unwrap();
+            assert!(found.x + found.width <= size.width - f32::from(PADDING) + 1.0);
+            assert_eq!(screen.text(diary.view(), EMPTY).is_some(), is_empty);
+            assert!(screen.text(diary.view(), "Replies").is_none());
+            let messages = press(&diary, size, button);
+            assert!(
+                match button {
+                    "Try again" => matches!(messages[..], [Message::Refresh]),
+                    _ => matches!(messages[..], [Message::OpenAccount]),
+                },
+                "{text}: {messages:?}"
+            );
+
+            // Nothing is said about it while that is looked into.
+            checking::again(&mut diary.checking).await;
+            assert!(screen.text(diary.view(), text).is_none(), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_notes_say_that_they_are_and_offer_to_try_again() {
+    let events = [event(1, NOON, "Frost")];
+    for size in [SMALLEST, USUAL] {
+        let (mut diary, mut screen) = Diary::new(size, &events);
+        diary.relays = write_relays(1);
+        let failed = [Err(RelayFailure::Unreachable)];
+        diary.checking = checking::finished(&diary.relays, &failed, None).await;
+        assert_eq!(diary.checking.problem(), Some(Problem::Unreachable));
+        let line = format!("Your relays could not be reached. {SAVED}");
+        assert!(screen.text(diary.view(), &line).is_some());
+        let messages = press(&diary, size, "Try again");
+        assert!(matches!(messages[..], [Message::Refresh]), "{messages:?}");
+
+        // The line stays, so that nothing moves.
+        checking::again(&mut diary.checking).await;
+        let list = |screen: &mut Screen, diary: &Diary| screen.text(diary.view(), "Frost");
+        assert!(screen.text(diary.view(), &line).is_some());
+        assert!(screen.text(diary.view(), "Trying again…").is_some());
+        assert!(screen.text(diary.view(), "Try again").is_none());
+        assert!(list(&mut screen, &diary).is_some());
+
+        diary.checking = checking::finished(&diary.relays, &[Ok(1)], None).await;
+        assert!(screen.text(diary.view(), &line).is_none());
+    }
+}
+
+#[tokio::test]
+async fn the_signer_and_the_relays_are_not_reported_twice() {
+    let unreachable = Signer::Unreachable { retrying: false };
+    let (mut diary, mut screen) = Diary::new(USUAL, &[event(1, NOON, "Frost")]);
+    diary.relays = write_relays(1);
+    diary.checking = checking::finished(&diary.relays, &[Ok(1)], None).await;
+    diary.signer = unreachable;
+    assert!(screen.text(diary.view(), SIGNER).is_some());
+    let messages = press(&diary, USUAL, "Try again");
+    assert!(matches!(messages[..], [Message::Retry]), "{messages:?}");
+    diary.signer = Signer::Unreachable { retrying: true };
+    assert!(screen.text(diary.view(), SIGNER).is_some());
+    assert!(screen.text(diary.view(), "Trying again…").is_some());
+
+    diary.signer = Signer::Refused;
+    let messages = press(&diary, USUAL, "Open Account");
+    assert!(matches!(messages[..], [Message::OpenAccount]));
+
+    // Both, with notes and without.
+    let failed = [Err(RelayFailure::Unreachable)];
+    diary.checking = checking::finished(&diary.relays, &failed, None).await;
+    diary.signer = unreachable;
+    for (events, text) in [
+        (
+            &[event(1, NOON, "Frost")][..],
+            format!("{OFFLINE}. {SAVED}"),
+        ),
+        (&[], OFFLINE.to_owned()),
+    ] {
+        diary.notes = with(events);
+        assert!(screen.text(diary.view(), &text).is_some());
+        assert!(screen.text(diary.view(), SIGNER).is_none());
+        let messages = press(&diary, USUAL, "Try again");
+        assert!(matches!(messages[..], [Message::RetryAll]), "{messages:?}");
+    }
+
+    // Not the network, so these are two things.
+    diary.notes = with(&[event(1, NOON, "Frost")]);
+    diary.checking = checking::finished(&diary.relays, &[refused()], None).await;
+    assert!(screen.text(diary.view(), SIGNER).is_some());
+    let refused = format!("Your relays refused to send your notes. {SAVED}");
+    assert!(screen.text(diary.view(), &refused).is_some());
+}
+
+/// The status is one line that is always there.
+#[tokio::test]
+async fn the_header_keeps_its_height_and_its_status_fits() {
+    let relays = write_relays(12);
+    let some = [Ok(1), Err(RelayFailure::Unreachable)];
+    for size in [SMALLEST, Size::new(STATUS_BESIDE, 600.0), USUAL] {
+        let (mut diary, mut screen) = Diary::new(size, &[event(1, NOON, "Frost")]);
+        let tabs = |diary: &Diary, screen: &mut Screen| screen.text(diary.view(), "Replies");
+        let before = tabs(&diary, &mut screen);
+        assert!(before.is_some());
+        diary.relays.clone_from(&relays);
+        diary.checking = checking::running(&relays, &some).await;
+        assert!(screen.text(diary.view(), "Checking 12 relays").is_some());
+        assert_eq!(tabs(&diary, &mut screen), before);
+        checking::finish(&mut diary.checking, &relays, None);
+        assert_eq!(tabs(&diary, &mut screen), before);
+        diary.checking = checking::finished(&relays, &[], None).await;
+        diary.checking.checked_before(NOON - 40 * 86_400);
+        assert_eq!(tabs(&diary, &mut screen), before);
+    }
 }

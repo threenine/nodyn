@@ -65,6 +65,7 @@ fn known(people: &People) -> Known<'_> {
             listed: &[],
             unavailable: None,
         },
+        checking: Box::leak(Box::default()),
     }
 }
 
@@ -518,4 +519,27 @@ fn many_relays_make_the_account_panel_scroll() {
     let last = ui.find(label("relay-29.example")).unwrap().bounds();
     let sign_out = ui.find(label("Sign out")).unwrap().bounds();
     assert!(last.height > 0.0 && last.y > SMALLEST.height && sign_out.y > last.y);
+}
+
+#[test]
+fn the_signer_is_mentioned_once_and_not_while_connecting_at_startup() {
+    const LINE: &str = "Your signer cannot be reached, so Nodyn cannot sign. Reading still works.";
+    let wide = Size::new(1264.0, 700.0);
+    let shown = |link: &'static Link, state| {
+        let view = home(state, user(), link, known(nobody()), None);
+        let mut ui: Ui<'_> = Simulator::with_size(settings(), wide, view);
+        shows(&mut ui, LINE)
+    };
+    for view in [View::Notes, View::Following, View::Followers] {
+        let state = Home {
+            view,
+            ..Home::default()
+        };
+        assert!(shown(&Link::Offline, state));
+        assert!(shown(&Link::Reconnecting { again: true }, state));
+        assert!(!shown(&Link::Reconnecting { again: false }, state));
+        // The panel says it instead.
+        let panel = Some(Panel::Account);
+        assert!(!shown(&Link::Offline, Home { panel, ..state }));
+    }
 }

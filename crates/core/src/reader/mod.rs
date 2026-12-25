@@ -224,6 +224,10 @@ enum Ask {
     Saved(Vec<u16>),
     /// Who follows the user.
     Followers,
+    /// To try again whatever is not working.
+    Reconnect,
+    /// To save when notes were last looked for, as a Unix time.
+    SaveChecked(u64),
 }
 
 /// Asks for events. Clones share one set of connections.
@@ -269,6 +273,20 @@ impl Reader {
         self.ask(Ask::Followers)
     }
 
+    /// Connects again to every relay that has dropped or stopped answering, without waiting for
+    /// the next automatic attempt. Looks for the relay list again if there is none to use, or if
+    /// nobody answered the last time. Requests made after this wait for both.
+    pub fn reconnect(&self) {
+        // Fails only if reading has stopped.
+        let _ = self.ask(Ask::Reconnect);
+    }
+
+    /// Saves when the user's notes were last looked for, as a Unix time. The next time reading
+    /// starts, [`Update::LastChecked`] gives it back.
+    pub fn save_checked(&self, time: u64) {
+        let _ = self.ask(Ask::SaveChecked(time));
+    }
+
     fn ask(&self, ask: Ask) -> Option<RequestId> {
         let id = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
         self.requests.send((id, ask)).ok().map(|()| id)
@@ -283,6 +301,9 @@ impl Reader {
 pub enum Update {
     /// Always first. Requests made now are answered from the store without waiting.
     Started(Reader),
+    /// When the user's notes were last looked for before now, as a Unix time. Not sent if that is
+    /// not known.
+    LastChecked(u64),
     /// Relays cannot be read. Requests are still answered from the store.
     Unavailable(Unavailable),
     /// The user's relays, in the order they are listed. Sent again if a newer list has
