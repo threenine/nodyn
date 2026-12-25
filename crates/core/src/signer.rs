@@ -18,23 +18,20 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nostr::prelude::{Keys, PublicKey, RelayUrl, ToBech32, Url};
+use nostr::prelude::{Keys, PublicKey, ToBech32, Url};
 use nostr_connect::prelude::{
     AsyncGetPublicKey, AuthUrlHandler, ErrorKind, NostrConnect, NostrConnectUri,
 };
 
 use crate::session::Session;
+use crate::sign_in_relays::SignInRelays;
 
 /// How long to wait for the signer. Long enough to approve on a phone.
 pub const SIGNER_TIMEOUT: Duration = Duration::from_mins(2);
 
-/// Relays offered in a `nostrconnect://` URI, where the signer answers.
-pub const NOSTR_CONNECT_RELAYS: [&str; 2] =
-    ["wss://relay.threenine.services", "wss://relay.nostr.build"];
-
 /// NIP-46 permissions requested in a `nostrconnect://` URI. Nodyn only reads for now, so
 /// it asks for nothing beyond the public key. Add `sign_event:<kind>` here with the first
-/// feature that publishes that kind.ostr.build
+/// feature that publishes that kind.
 const REQUESTED_PERMISSIONS: &str = "get_public_key";
 
 /// Where the signer can send the user to learn about Nodyn.
@@ -191,18 +188,12 @@ pub struct NostrConnectRequest {
 }
 
 impl NostrConnectRequest {
-    /// Creates a request with a fresh client keypair and secret.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: the built-in relay URLs are valid.
+    /// Creates a request with a fresh client keypair and secret, for a signer to answer on
+    /// the relays the user chose.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(relays: &SignInRelays) -> Self {
         let keys = Keys::generate();
-        let relays = NOSTR_CONNECT_RELAYS
-            .iter()
-            .map(|r| RelayUrl::parse(r).expect("built-in relay URL is valid"));
-        let uri = NostrConnectUri::client(keys.public_key(), relays, crate::NAME);
+        let uri = NostrConnectUri::client(keys.public_key(), relays.urls().to_vec(), crate::NAME);
         Self { keys, uri }
     }
 
@@ -242,12 +233,6 @@ impl NostrConnectRequest {
     /// See [`SignInError`].
     pub async fn connect(self, on_auth_url: AuthUrlCallback) -> Result<SignedIn, SignInError> {
         connect(self.uri, self.keys, on_auth_url).await
-    }
-}
-
-impl Default for NostrConnectRequest {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -337,6 +322,13 @@ impl AuthUrlHandler for AuthUrl {
 mod tests {
     use super::*;
 
+    fn new_request() -> NostrConnectRequest {
+        let mut relays = SignInRelays::default();
+        relays.add("wss://relay.one.example").unwrap();
+        relays.add("wss://relay.two.example").unwrap();
+        NostrConnectRequest::new(&relays)
+    }
+
     const BUNKER: &str = "bunker://79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3?relay=wss://relay.nsec.app&secret=abc";
 
     #[test]
@@ -380,7 +372,7 @@ mod tests {
 
     #[test]
     fn refuses_client_uri_where_bunker_expected() {
-        let request = NostrConnectRequest::new();
+        let request = new_request();
         assert_eq!(
             parse_bunker_uri(&request.uri()),
             Err(SignInError::NotABunkerUri)
@@ -405,13 +397,16 @@ mod tests {
 
     #[test]
     fn nostr_connect_uri_has_the_nip46_parameters() {
-        let request = NostrConnectRequest::new();
+        let request = new_request();
         let uri = request.uri();
         assert!(
             uri.starts_with(&format!("nostrconnect://{}?", request.keys.public_key())),
             "{uri}"
         );
-        assert_eq!(param(&uri, "relay"), NOSTR_CONNECT_RELAYS);
+        assert_eq!(
+            param(&uri, "relay"),
+            ["wss://relay.one.example", "wss://relay.two.example"]
+        );
         assert_eq!(param(&uri, "name"), ["Nodyn"]);
         assert_eq!(param(&uri, "url"), ["https://github.com/threenine/nodyn"]);
         assert_eq!(param(&uri, "perms"), ["get_public_key"]);
@@ -421,22 +416,22 @@ mod tests {
 
     #[test]
     fn nostr_connect_uri_carries_the_secret_the_connection_checks() {
-        let request = NostrConnectRequest::new();
+        let request = new_request();
         let secret = param(&request.uri(), "secret");
         assert_eq!(secret.len(), 1);
         assert!(!secret[0].is_empty());
         assert_eq!(request.uri.secret(), Some(secret[0].as_str()));
         // Each request gets its own keypair and secret.
-        let other = NostrConnectRequest::new();
+        let other = new_request();
         assert_ne!(request.keys.public_key(), other.keys.public_key());
         assert_ne!(secret, param(&other.uri(), "secret"));
     }
 
     #[test]
     fn nostr_connect_uri_escapes_its_values() {
-        let uri = NostrConnectRequest::new().uri();
+        let uri = new_request().uri();
         assert!(
-            uri.contains("relay=wss%3A%2F%2Frelay.threenine.services&"),
+            uri.contains("relay=wss%3A%2F%2Frelay.one.example&"),
             "{uri}"
         );
         assert!(!uri.contains(['{', '"', ' ']), "{uri}");
@@ -444,7 +439,7 @@ mod tests {
 
     #[test]
     fn debug_hides_connect_secret() {
-        let request = NostrConnectRequest::new();
+        let request = new_request();
         let secret = request.uri.secret().unwrap();
         assert!(!format!("{request:?}").contains(secret));
     }

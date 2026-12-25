@@ -4,6 +4,7 @@ use cosmic::iced::Alignment;
 use cosmic::iced::widget::qr_code;
 use cosmic::prelude::*;
 use cosmic::widget;
+use nodyn_core::sign_in_relays::SignInRelays;
 
 use crate::app::{Message, Typed};
 
@@ -37,7 +38,16 @@ pub fn sign_in(typed: &Typed, visible: bool) -> Element<'_, Message> {
         .push(
             widget::settings::section()
                 .title("Or scan with your signer")
-                .add(widget::button::standard("Show QR code").on_press(Message::ShowQrCode)),
+                .add(
+                    widget::Row::new()
+                        .spacing(8)
+                        .push(
+                            widget::button::standard("Show QR code").on_press(Message::ShowQrCode),
+                        )
+                        .push(widget::button::text("Change relays").on_press(Message::EditRelays))
+                        // Too wide for one line in the narrowest window.
+                        .wrap(),
+                ),
         )
         .into()
 }
@@ -55,8 +65,8 @@ pub fn waiting(text: &str, cancel: Option<Message>) -> Element<'_, Message> {
     column.into()
 }
 
-/// Shows a `nostrconnect://` link for the signer to scan or copy.
-pub fn scan(qr: Option<&qr_code::Data>) -> Element<'_, Message> {
+/// Shows a `nostrconnect://` link for the signer to scan or copy, and the relays in it.
+pub fn scan<'a>(qr: Option<&'a qr_code::Data>, relays: &SignInRelays) -> Element<'a, Message> {
     let mut column = widget::Column::new()
         .spacing(16)
         .align_x(Alignment::Center)
@@ -74,6 +84,9 @@ pub fn scan(qr: Option<&qr_code::Data>) -> Element<'_, Message> {
                 .push(widget::button::standard("Copy link").on_press(Message::CopyUri))
                 .push(widget::button::standard("Cancel").on_press(Message::Cancel)),
         )
-        .push(widget::text::caption("Waiting for your signer…"))
+        .push(widget::text::caption(format!(
+            "Waiting for your signer on {}",
+            relays.iter().collect::<Vec<_>>().join(", ")
+        )))
         .into()
 }

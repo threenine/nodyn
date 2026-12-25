@@ -24,7 +24,9 @@ architecture or branch work.
   show none. The reader needs only the public key, so reading works while the signer is offline.
 - Read only from the relays in the user's own relay list (NIP-65, kind 10002). There are no
   default relays. The relays used for sign-in are asked for that list and nothing else, unless
-  they are in it. Leave the SDK's gossip option off, because it connects to other relays.
+  they are in it. The user chooses the relays for QR code sign-in
+  (`nodyn_core::sign_in_relays`); the suggested ones are only a starting point and are never
+  used until the user accepts them. A pasted `bunker://` link brings its own. Leave the SDK's gossip option off, because it connects to other relays.
 - No `nostr`, `nostr-sdk` or `nostr-sqlite` type may appear in the public API of
   `nodyn_core::reader` or `nodyn_core::store`.
 - `nodyn_core::store` keeps the user's events in
