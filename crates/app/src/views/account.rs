@@ -43,14 +43,15 @@ pub fn account<'a>(npub: &str, link: &Link) -> Element<'a, Message> {
                     .spacing(8)
                     .push(widget::button::standard("Try again").on_press(Message::Retry))
                     // Signing out deletes the refused session and shows the sign-in page.
-                    .push(widget::button::suggested("Sign in again").on_press(Message::SignOut)),
+                    .push(widget::button::suggested("Sign in again").on_press(Message::SignOut))
+                    // Too wide for one line in the narrowest window.
+                    .wrap(),
             )
             .into(),
     };
 
     widget::Column::new()
         .spacing(16)
-        .push(widget::text::title3("Account"))
         .push(
             widget::settings::section()
                 .title("Signed in as")

@@ -2856,6 +2856,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "iced_selector"
+version = "0.14.0"
+source = "git+https://github.com/pop-os/libcosmic?rev=2307d94f5d415b4488c642bc110e1b8e86a584af#2307d94f5d415b4488c642bc110e1b8e86a584af"
+dependencies = [
+ "iced_core 0.14.0 (git+https://github.com/pop-os/libcosmic?rev=2307d94f5d415b4488c642bc110e1b8e86a584af)",
+]
+
+[[package]]
+name = "iced_test"
+version = "0.14.0"
+source = "git+https://github.com/pop-os/libcosmic?rev=2307d94f5d415b4488c642bc110e1b8e86a584af#2307d94f5d415b4488c642bc110e1b8e86a584af"
+dependencies = [
+ "iced_futures 0.14.0 (git+https://github.com/pop-os/libcosmic?rev=2307d94f5d415b4488c642bc110e1b8e86a584af)",
+ "iced_program",
+ "iced_renderer",
+ "iced_runtime",
+ "iced_selector",
+ "nom",
+ "png 0.18.1",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "iced_tiny_skia"
 version = "0.14.0"
 source = "git+https://github.com/pop-os/libcosmic?rev=2307d94f5d415b4488c642bc110e1b8e86a584af#2307d94f5d415b4488c642bc110e1b8e86a584af"
@@ -3900,6 +3924,7 @@ checksum = "fd6f12461d14b5768028d39fab3cdfbcefb0bc7f09e95f413a00b6fdedcc9c2d"
 name = "nodyn-app"
 version = "0.1.0"
 dependencies = [
+ "iced_test",
  "libcosmic",
  "nodyn-core",
  "tempfile",
@@ -3934,6 +3959,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "nom"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -4436,7 +4470,7 @@ dependencies = [
  "pbkdf2",
  "serde",
  "serde_bytes",
- "sha2",
+ "sha2 0.11.3",
  "subtle",
  "tokio",
  "zbus 6.6.0",
@@ -5258,7 +5292,7 @@ version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
- "sha2",
+ "sha2 0.11.3",
  "walkdir",
 ]
 
@@ -5562,6 +5596,17 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
