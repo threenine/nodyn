@@ -196,15 +196,24 @@ pub struct Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(u64);
 
+/// Something the app asked for.
+#[derive(Debug)]
+enum Ask {
+    /// Events from the store, then from relays.
+    Events(Request),
+    /// The user's own saved events of these kinds.
+    Saved(Vec<u16>),
+}
+
 /// Asks for events. Clones share one set of connections.
 #[derive(Debug, Clone)]
 pub struct Reader {
-    requests: UnboundedSender<(RequestId, Request)>,
+    requests: UnboundedSender<(RequestId, Ask)>,
     next: Arc<AtomicU64>,
 }
 
 impl Reader {
-    fn new(requests: UnboundedSender<(RequestId, Request)>) -> Self {
+    fn new(requests: UnboundedSender<(RequestId, Ask)>) -> Self {
         Self {
             requests,
             next: Arc::default(),
@@ -217,8 +226,21 @@ impl Reader {
     /// `None` if reading has stopped.
     #[must_use = "the ID is needed to recognise the results"]
     pub fn request(&self, request: Request) -> Option<RequestId> {
+        self.ask(Ask::Events(request))
+    }
+
+    /// Asks for all of the user's own saved events of these kinds, however many there are. No
+    /// relay is asked, so [`Update::Saved`] and [`Update::Finished`] follow at once.
+    ///
+    /// `None` if reading has stopped.
+    #[must_use = "the ID is needed to recognise the results"]
+    pub fn request_saved(&self, kinds: Vec<u16>) -> Option<RequestId> {
+        self.ask(Ask::Saved(kinds))
+    }
+
+    fn ask(&self, ask: Ask) -> Option<RequestId> {
         let id = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
-        self.requests.send((id, request)).ok().map(|()| id)
+        self.requests.send((id, ask)).ok().map(|()| id)
     }
 }
 

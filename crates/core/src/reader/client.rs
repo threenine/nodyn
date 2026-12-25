@@ -23,8 +23,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::recorder::{Record, Recorder};
 use super::relay_list::Choice;
 use super::{
-    About, Connection, Reader, ReaderSettings, RelayAddress, RelayFailure, RelayRole, RelayState,
-    Request, RequestId, Unavailable, Update, relay_list,
+    About, Ask, Connection, Reader, ReaderSettings, RelayAddress, RelayFailure, RelayRole,
+    RelayState, Request, RequestId, Unavailable, Update, relay_list,
 };
 use crate::profile::PersonKey;
 use crate::store::Accounts;
@@ -105,11 +105,17 @@ async fn run(
 
     loop {
         tokio::select! {
-            Some((id, request)) = requests.recv() => {
-                let filter = filter(user, &request);
-                recorder.begin(id, filter.clone());
-                source.ask(id, Asked::from(&request.about), filter, &recorder);
-            }
+            Some((id, ask)) = requests.recv() => match ask {
+                Ask::Events(request) => {
+                    let filter = filter(user, &request);
+                    recorder.begin(id, filter.clone());
+                    source.ask(id, Asked::from(&request.about), filter, &recorder);
+                }
+                Ask::Saved(kinds) => {
+                    recorder.begin(id, saved_filter(user, &kinds));
+                    recorder.record(Record::Asked { id, relays: 0 });
+                }
+            },
             found = &mut lookup, if looking => {
                 looking = false;
                 let choice =
@@ -352,6 +358,16 @@ fn filter(user: PublicKey, request: &Request) -> Filter {
             filter.authors(people.iter().copied().map(PersonKey::to_nostr))
         }
     }
+}
+
+/// All of the user's own events of these kinds. For the store only: relays limit how many they
+/// return.
+fn saved_filter(user: PublicKey, kinds: &[u16]) -> Filter {
+    Filter::new()
+        .author(user)
+        .kinds(kinds.iter().copied().map(Kind::from_u16))
+        // The store has a limit of its own, unless it is given one.
+        .limit(u32::MAX as usize)
 }
 
 /// A request for one relay to answer.

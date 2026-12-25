@@ -1,6 +1,7 @@
 //! Nodyn desktop app.
 
 mod app;
+mod notes;
 mod people;
 mod theme;
 mod views;

@@ -30,12 +30,22 @@ architecture or branch work.
 - Other people's events (`About::FromPeople`) also come only from the relays in the user's
   list. Never contact the relays those people use.
 - No `nostr`, `nostr-sdk` or `nostr-sqlite` type may appear in the public API of
-  `nodyn_core::reader`, `nodyn_core::store` or `nodyn_core::profile`.
+  `nodyn_core::reader`, `nodyn_core::store`, `nodyn_core::profile` or `nodyn_core::notes`.
 - Profiles are read-only: they are changed in the user's signer app. `Profile` leaves out
   `picture`, `banner` and `website`, so no view can load an address someone else chose. Never
   mark a NIP-05 identifier as verified.
 - Text other people wrote goes through `nodyn_core::profile` (`Profile` or `note_text`) before it
   is shown. Changing `profile/avatar.rs` gives everyone a new avatar.
+- The user's own notes go through `nodyn_core::notes`, which splits a note into text, people,
+  links and pictures. Text is cleaned first, then split, then shortened, so a cut never makes a
+  different link. Links are found there, not with the Nostr library's finder, which can shorten
+  an address into one that goes elsewhere. Only `http` and `https` count, the whole address is
+  shown, and the address opened is the one shown.
+- Never load a link or picture to show a note. `app.rs` opens one with `xdg-open` when the user
+  presses it, and checks for `http` or `https` again there.
+- Long lists use `widgets::long_list`, which draws only the rows near the view. Keep its `Scroll`
+  in the app's state, so the place is kept while a panel covers the list.
+- `Reader::request_saved` reads saved events and contacts no relay.
 - `nodyn_core::store` keeps the user's events in
   `~/.local/share/io.threenine.Nodyn/accounts/<public key>/events.sqlite3`. Only the reader's
   recorder task opens it, and only `Accounts::remove_all_except` deletes it, after it is closed.

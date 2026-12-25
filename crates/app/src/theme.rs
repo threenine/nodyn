@@ -118,6 +118,12 @@ pub const SECONDARY_TEXT: cosmic::theme::Text = cosmic::theme::Text::Custom(|the
     ..text::Catalog::style(theme, &cosmic::theme::Text::Default)
 });
 
+/// For text in the accent colour.
+pub const ACCENT_TEXT: cosmic::theme::Text = cosmic::theme::Text::Custom(|theme| text::Style {
+    color: Some(colours(theme).selected_text),
+    ..text::Catalog::style(theme, &cosmic::theme::Text::Default)
+});
+
 /// The threenine theme for the given mode.
 pub fn brand(is_dark: bool) -> cosmic::Theme {
     let builder = if is_dark {

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cosmic::app::CosmicFlags;
 use cosmic::cosmic_config::CosmicConfigEntry;
@@ -11,9 +12,10 @@ use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nodyn_core::account::{AccountState, state_config};
+use nodyn_core::notes::Link as WebLink;
 use nodyn_core::profile::PersonKey;
 use nodyn_core::reader::{
-    self, About, Reader, ReaderSettings, RelayState, Request, RequestId, Unavailable, Update,
+    self, About, Event, Reader, ReaderSettings, RelayState, Request, RequestId, Unavailable, Update,
 };
 use nodyn_core::session::{KeyringStore, Session, SessionStore};
 use nodyn_core::sign_in_relays::SignInRelays;
@@ -22,6 +24,7 @@ use nodyn_core::signer::{
 };
 use nodyn_core::store::Accounts;
 
+use crate::notes::{NoteNumber, Notes, RowKey, Tab};
 use crate::people::People;
 use crate::views::{self, Home, Panel, RelayEditor, View};
 use crate::widgets;
@@ -113,13 +116,16 @@ struct Reading {
     /// other people are kept apart, in `people`, so a slow one never holds up a refresh.
     unfinished: HashSet<RequestId>,
     people: People,
+    notes: Notes,
 }
 
 impl Reading {
-    /// Forgets the last sign-in's reader and ignores anything it still sends.
-    fn reset(&mut self) {
+    /// Forgets the last sign-in's reader and ignores anything it still sends. `user` is who is
+    /// signed in now.
+    fn reset(&mut self, user: Option<PersonKey>) {
         *self = Self {
             sign_in: self.sign_in + 1,
+            notes: user.map(Notes::new).unwrap_or_default(),
             ..Self::default()
         };
     }
@@ -130,9 +136,9 @@ impl Reading {
         }
         match update {
             Update::Started(reader) => {
-                self.unfinished.extend(request_newest(&reader));
-                self.people.refresh(&reader);
+                self.notes.start(&reader);
                 self.reader = Some(reader);
+                self.ask_again();
             }
             Update::Unavailable(reason) => {
                 self.unavailable = Some(reason);
@@ -142,9 +148,8 @@ impl Reading {
                 // The first time, the requests made at the start are still waiting for these.
                 let changed = !self.relays.is_empty();
                 self.relays = relays;
-                if changed && let Some(reader) = &self.reader {
-                    self.unfinished.extend(request_newest(reader));
-                    self.people.refresh(reader);
+                if changed {
+                    self.ask_again();
                 }
             }
             Update::Relay(state) => {
@@ -155,29 +160,59 @@ impl Reading {
             Update::Finished(request) => {
                 self.unfinished.remove(&request);
                 self.people.finished(request);
+                self.notes.finished(request, self.reader.as_ref());
+                self.name_people();
             }
-            // The user's own notes are only saved so far. Showing them comes with the notes
-            // view (threenine/workspace#187).
             Update::Saved { request, events } => {
-                for event in &events {
-                    self.people.add(request, event);
-                }
+                self.add(request, &events);
+                self.name_people();
             }
-            Update::Event { request, event } => self.people.add(request, &event),
-            Update::Deleted(events) => self.people.delete(&events),
+            Update::Event { request, event } => self.add(request, std::slice::from_ref(&*event)),
+            Update::Deleted(events) => {
+                self.people.delete(&events);
+                self.notes.delete(&events);
+            }
             Update::Answered {
-                request, result, ..
-            } => self.people.answered(request, result.is_ok()),
+                request,
+                result,
+                oldest,
+                ..
+            } => {
+                self.people.answered(request, result.is_ok());
+                self.notes.answered(request, &result, oldest);
+            }
+        }
+    }
+
+    fn add(&mut self, request: RequestId, events: &[Event]) {
+        for event in events {
+            self.people.add(request, event);
+        }
+        self.notes.add(events);
+        // A search finds people by name.
+        if self.notes.is_searching() {
+            self.notes.changed();
+        }
+    }
+
+    /// Asks for the profiles of everyone the notes name, once each.
+    fn name_people(&mut self) {
+        self.people.show(self.reader.as_ref(), self.notes.people());
+    }
+
+    /// Asks for the newest of everything.
+    fn ask_again(&mut self) {
+        if let Some(reader) = &self.reader {
+            self.unfinished.extend(request_newest(reader));
+            self.unfinished.extend(self.notes.refresh(reader));
+            self.people.refresh(reader);
         }
     }
 
     /// Asks for the newest events again, unless the last requests are still being answered.
     fn refresh(&mut self) {
-        if self.unfinished.is_empty()
-            && let Some(reader) = &self.reader
-        {
-            self.unfinished.extend(request_newest(reader));
-            self.people.refresh(reader);
+        if self.unfinished.is_empty() {
+            self.ask_again();
         }
     }
 }
@@ -191,10 +226,10 @@ fn log_timing(events: usize) {
     }
 }
 
-/// Asks for the user's own newest events: profile, follow list and relay list, then notes,
-/// then deletions. Separately, so many of one kind cannot crowd out another.
+/// Asks for the user's own newest events, apart from notes: profile, follow list and relay
+/// list, then deletions. Separately, so many of one kind cannot crowd out another.
 fn request_newest(reader: &Reader) -> Vec<RequestId> {
-    [(vec![0, 3, 10002], 10), (vec![1], 50), (vec![5], 500)]
+    [(vec![0, 3, 10002], 10), (vec![5], 500)]
         .into_iter()
         // `None` means reading has stopped, which ends the subscription too.
         .filter_map(|(kinds, limit)| {
@@ -265,6 +300,18 @@ pub enum Message {
     OpenAccount,
     /// Opens someone's profile. Focus returns to the given widget when it closes.
     OpenProfile(PersonKey, widget::Id),
+    /// The same, from a mention in a note.
+    OpenMention(PersonKey, widget::Id, NoteNumber),
+    ShowTab(Tab),
+    SearchNotes(String),
+    /// The last row of the notes in view.
+    NotesSeen(usize),
+    ShowAll(NoteNumber),
+    CopyNote(NoteNumber),
+    /// Opens a link from a note in the browser.
+    OpenLink(WebLink),
+    /// Another minute has passed, so it may be another day.
+    Minute,
     ClosePanel,
 }
 
@@ -286,6 +333,8 @@ pub struct App {
     home: Home,
     /// What opened the panel. Focus returns there when it closes.
     opener: Option<widget::Id>,
+    /// The note that what opened the panel is in.
+    opener_note: Option<NoteNumber>,
     /// Where events are saved.
     accounts: Accounts,
 }
@@ -331,6 +380,7 @@ impl cosmic::Application for App {
             reading: Reading::default(),
             home: Home::default(),
             opener: None,
+            opener_note: None,
             accounts,
         };
         (app, Task::batch([title, crate::theme::load_fonts(), load]))
@@ -338,7 +388,11 @@ impl cosmic::Application for App {
 
     /// Reads from the user's relays while they are signed in.
     fn subscription(&self) -> Subscription<Message> {
-        match &self.account {
+        let Account::SignedIn { .. } = &self.account else {
+            return Subscription::none();
+        };
+        let minutes = cosmic::iced::time::every(Duration::from_mins(1)).map(|_| Message::Minute);
+        let reading = match &self.account {
             Account::SignedIn {
                 reader: Some(settings),
                 ..
@@ -351,7 +405,8 @@ impl cosmic::Application for App {
                 read_relays,
             ),
             _ => Subscription::none(),
-        }
+        };
+        Subscription::batch([minutes, reading])
     }
 
     /// Keeps the threenine theme when the user switches COSMIC between light and dark.
@@ -381,8 +436,9 @@ impl cosmic::Application for App {
             ),
             Account::WaitingForScan { qr, relays, .. } => views::scan(qr.as_deref(), relays),
             Account::SignedIn { user, link, .. } => {
-                let people = &self.reading.people;
-                return views::home(self.home, *user, link, people, self.error.as_deref());
+                let Reading { people, notes, .. } = &self.reading;
+                let error = self.error.as_deref();
+                return views::home(self.home, *user, link, people, notes, error);
             }
         };
 
@@ -404,6 +460,8 @@ impl cosmic::Application for App {
             .into()
     }
 
+    // One flat match reads better than one split to be shorter.
+    #[allow(clippy::too_many_lines)]
     fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
             Message::Loaded(loaded) => return self.loaded(loaded),
@@ -491,10 +549,31 @@ impl cosmic::Application for App {
                 self.open_panel(Panel::Account, widgets::account_button());
             }
             Message::OpenProfile(person, opener) => {
-                let Reading { reader, people, .. } = &mut self.reading;
-                people.open(reader.as_ref(), person);
-                self.open_panel(Panel::Profile(person), opener);
+                self.open_profile(person, opener);
             }
+            Message::OpenMention(person, opener, note) => {
+                self.open_profile(person, opener);
+                self.opener_note = Some(note);
+            }
+            Message::ShowTab(tab) => {
+                let Reading { reader, notes, .. } = &mut self.reading;
+                notes.show(tab);
+                notes.seen(0, reader.as_ref());
+            }
+            Message::SearchNotes(query) => self.reading.notes.search(query),
+            Message::NotesSeen(row) => {
+                let Reading { reader, notes, .. } = &mut self.reading;
+                notes.seen(row, reader.as_ref());
+            }
+            Message::ShowAll(note) => self.reading.notes.show_all(note),
+            Message::CopyNote(note) => {
+                if let Some(text) = self.reading.notes.copy(note) {
+                    return cosmic::iced::clipboard::write(text);
+                }
+            }
+            Message::OpenLink(link) => open_link(link.address()),
+            // The time zone may have changed too.
+            Message::Minute => self.reading.notes.changed(),
             Message::ClosePanel => return self.close_panel(),
         }
         Task::none()
@@ -502,18 +581,29 @@ impl cosmic::Application for App {
 }
 
 impl App {
+    fn open_profile(&mut self, person: PersonKey, opener: widget::Id) {
+        let Reading { reader, people, .. } = &mut self.reading;
+        people.open(reader.as_ref(), person);
+        self.open_panel(Panel::Profile(person), opener);
+    }
+
     fn open_panel(&mut self, panel: Panel, opener: widget::Id) {
         self.home.panel = Some(panel);
         self.home.copied = false;
         self.opener = Some(opener);
+        self.opener_note = None;
     }
 
     /// Closes the open panel, if any, and puts keyboard focus back on what opened it.
     fn close_panel(&mut self) -> Task<cosmic::Action<Message>> {
         self.reading.people.close();
         self.home.copied = false;
+        if let Some(note) = self.opener_note.take() {
+            self.reading.notes.scroll.reveal(RowKey::Note(note));
+        }
         match (self.home.panel.take(), self.opener.take()) {
-            (Some(_), Some(opener)) => widget::button::focus(opener),
+            // The note it was in may have been deleted meanwhile.
+            (Some(_), Some(opener)) => widgets::focus_or(opener, views::list_id()),
             _ => Task::none(),
         }
     }
@@ -542,9 +632,10 @@ impl App {
 
     /// Shows the main window as it is after every sign-in, and starts reading.
     fn show_home(&mut self, user: PersonKey, link: Link, reader: Option<ReaderSettings>) {
-        self.reading.reset();
+        self.reading.reset(Some(user));
         self.home = Home::default();
         self.opener = None;
+        self.opener_note = None;
         self.account = Account::SignedIn { user, link, reader };
     }
 
@@ -581,7 +672,7 @@ impl App {
     fn end_session(&mut self, signer: Option<RemoteSigner>) -> Task<cosmic::Action<Message>> {
         // Ends the subscription, so the reader closes the saved events.
         self.account = Account::SigningOut;
-        self.reading.reset();
+        self.reading.reset(None);
         publish_account(None);
         let accounts = self.accounts.clone();
         cosmic::task::future(async move {
@@ -598,7 +689,7 @@ impl App {
             self.error = Some(error.to_string());
         }
         self.account = Account::SignedOut;
-        self.reading.reset();
+        self.reading.reset(None);
         publish_account(None);
     }
 
@@ -848,17 +939,27 @@ async fn find_session() -> Loaded {
 /// Opens an `auth_url` from the signer in the default browser. The core only passes
 /// `https` URLs through.
 fn open_auth_url() -> AuthUrlCallback {
-    Arc::new(|url: String| {
-        match std::process::Command::new("xdg-open").arg(&url).spawn() {
-            // Reap xdg-open when it exits so it does not linger as a zombie.
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            Err(error) => eprintln!("nodyn: could not open the signer's approval page: {error}"),
+    Arc::new(|url: String| open_in_browser(&url, "the signer's approval page"))
+}
+
+/// Opens a link from a note in the default browser. Checked again here, because `xdg-open`
+/// also opens files and other apps.
+fn open_link(address: &str) {
+    if let Some(link) = WebLink::parse(address) {
+        open_in_browser(link.address(), "a link");
+    }
+}
+
+fn open_in_browser(url: &str, what: &str) {
+    match std::process::Command::new("xdg-open").arg(url).spawn() {
+        // Reap xdg-open when it exits so it does not linger as a zombie.
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
-    })
+        Err(error) => eprintln!("nodyn: could not open {what}: {error}"),
+    }
 }
 
 /// Tells the applet who is signed in. Holds the public `npub` only.
@@ -916,7 +1017,7 @@ mod tests {
         reading.update(0, Update::Relays(relays.clone()));
         reading.update(0, Update::Unavailable(Unavailable::NoRelayList));
 
-        reading.reset();
+        reading.reset(None);
         assert!(reading.relays.is_empty() && reading.unavailable.is_none());
         reading.update(0, Update::Relays(relays.clone()));
         reading.update(0, Update::Unavailable(Unavailable::NoRelayList));
@@ -946,6 +1047,7 @@ mod tests {
             reading: Reading::default(),
             home: Home::default(),
             opener: None,
+            opener_note: None,
             accounts: Accounts::at("unused"),
         };
         app.show_home(user(), Link::Offline, None);
@@ -997,6 +1099,54 @@ mod tests {
         let _ = app.update(Message::OpenProfile(user(), row));
         let _ = app.update(Message::OpenAccount);
         assert_eq!(app.opener, Some(widgets::account_button()));
+    }
+
+    fn note(number: u64, content: &str) -> Event {
+        people::tests::event(user(), 1, number, content)
+    }
+
+    /// Signed in, with these notes found.
+    async fn with_notes(notes: Vec<Event>) -> App {
+        let (_updates, reader) = people::tests::reader().await;
+        let mut app = signed_in();
+        let sign_in = app.reading.sign_in;
+        let request = request_newest(&reader)[0];
+        let saved = Update::Saved {
+            request,
+            events: notes,
+        };
+        let _ = app.update(Message::Reading(sign_in, saved));
+        app
+    }
+
+    #[tokio::test]
+    async fn copying_a_note_gives_its_original_text() {
+        let text = format!("With  nostr:{}\u{200b} today", user().npub());
+        let mut app = with_notes(vec![note(1, &text)]).await;
+        assert_eq!(copied(app.update(Message::CopyNote(0))), text);
+        assert_eq!(app.reading.notes.copied, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_note_deleted_meanwhile_does_not_stop_a_profile_closing() {
+        let mut app = with_notes(vec![note(1, "Hello")]).await;
+        let sign_in = app.reading.sign_in;
+        let id = widget::Id::new("note-0-0-0");
+        let _ = app.update(Message::OpenMention(user(), id, 0));
+        assert_eq!(app.home.panel, Some(Panel::Profile(user())));
+        let deleted = Update::Deleted(vec!["1-1".into()]);
+        let _ = app.update(Message::Reading(sign_in, deleted));
+        // Something still gets the focus.
+        assert_eq!(app.update(Message::ClosePanel).units(), 1);
+        assert!(app.reading.notes.rows(&app.reading.people).is_empty());
+    }
+
+    #[tokio::test]
+    async fn signing_out_forgets_the_notes() {
+        let mut app = with_notes(vec![note(1, "Hello")]).await;
+        assert!(!app.reading.notes.rows(&app.reading.people).is_empty());
+        app.reading.reset(None);
+        assert!(app.reading.notes.rows(&app.reading.people).is_empty());
     }
 
     #[test]
@@ -1163,12 +1313,13 @@ mod tests {
         let mut reading = Reading::default();
         let mut updates = Box::pin(reader::read(settings, accounts.clone()));
         let mut saved = 0;
-        while reading.unavailable.is_none() || saved < 3 {
+        while reading.unavailable.is_none() || saved < 4 {
             let update = updates.next().await.unwrap();
             saved += usize::from(matches!(update, Update::Saved { .. }));
             reading.update(0, update);
         }
-        assert_eq!(saved, 3);
+        // Every saved note, then the newest of each kind.
+        assert_eq!(saved, 4);
 
         let store = MemoryStore::default();
         drop(updates);

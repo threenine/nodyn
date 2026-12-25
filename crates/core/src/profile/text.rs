@@ -39,6 +39,11 @@ pub fn note_text(content: &str) -> String {
     clean(content, Lines::Many, LONG).unwrap_or_default()
 }
 
+/// The whole text of a note, cleaned up in the same way but never shortened.
+pub(crate) fn whole_text(content: &str) -> String {
+    clean(content, Lines::Many, usize::MAX).unwrap_or_default()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lines {
     One,
@@ -122,8 +127,8 @@ impl Gap {
     }
 }
 
-/// Makes room for "…" within `limit` characters, and adds it.
-fn shorten(text: &mut String, limit: usize) {
+/// Makes room for "…" within `limit` characters, and adds it. `limit` is at least 1.
+pub(crate) fn shorten(text: &mut String, limit: usize) {
     if let Some((end, _)) = text.char_indices().nth(limit - 1) {
         text.truncate(end);
     }

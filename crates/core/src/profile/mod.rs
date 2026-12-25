@@ -18,6 +18,7 @@ mod text;
 
 pub use avatar::{Avatar, DotSize};
 pub use text::note_text;
+pub(crate) use text::{shorten as shorten_text, whole_text};
 
 /// A person's public key: 32 bytes. Not checked to be one that somebody holds.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,7 +64,6 @@ impl PersonKey {
     }
 
     // Not `From` impls, which would put the `nostr` type in the public API.
-    #[cfg(feature = "signer")]
     pub(crate) fn from_nostr(key: PublicKey) -> Self {
         Self(*key.as_bytes())
     }
