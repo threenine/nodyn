@@ -3,41 +3,70 @@
 //! Parsed here rather than with the SDK's `extract_relay_list`, which silently drops a
 //! relay with an empty or unknown marker.
 
-use nostr::prelude::{Event, Tag};
+use std::cmp::Reverse;
+
+use nostr::prelude::{Event, EventId, Tag, Timestamp};
 
 use super::{RelayAddress, RelayRole, Unavailable};
 
-/// Decides what to read from, given every list found on the sign-in relays and whether
-/// any of those relays answered at all.
+pub(super) type Relays = Vec<(RelayAddress, RelayRole)>;
+
+/// What to read from.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Choice {
+    /// The saved list is still the newest.
+    Saved,
+    /// These relays, from a new list.
+    New(Event, Relays),
+    /// No relay. Holds the new list, if that is the reason.
+    Nothing(Option<Event>, Unavailable),
+}
+
+/// Decides what to read from, given every list that relays returned, whether any relay
+/// answered at all, and the saved list.
 pub(super) fn choose(
     lists: impl IntoIterator<Item = Event>,
     any_answered: bool,
-) -> Result<Vec<(RelayAddress, RelayRole)>, Unavailable> {
-    match newest(lists) {
-        Some(list) => {
-            let relays = parse(list.tags.iter().map(Tag::as_slice));
+    saved: Option<&Event>,
+) -> Choice {
+    let list = newest(lists).filter(|list| saved.is_none_or(|saved| age(list) < age(saved)));
+    match (list, saved) {
+        (Some(list), _) => {
+            let relays = parse(&list);
             if relays.is_empty() {
-                Err(Unavailable::NoUsableRelays)
+                Choice::Nothing(Some(list), Unavailable::NoUsableRelays)
             } else {
-                Ok(relays)
+                Choice::New(list, relays)
             }
         }
-        None if any_answered => Err(Unavailable::NoRelayList),
-        None => Err(Unavailable::SignInRelaysUnreachable),
+        (None, Some(saved)) if parse(saved).is_empty() => {
+            Choice::Nothing(None, Unavailable::NoUsableRelays)
+        }
+        (None, Some(_)) => Choice::Saved,
+        (None, None) if any_answered => Choice::Nothing(None, Unavailable::NoRelayList),
+        (None, None) => Choice::Nothing(None, Unavailable::SignInRelaysUnreachable),
     }
 }
 
-/// The list to use: the latest, or the lowest ID if two have the same time (NIP-01).
 fn newest(lists: impl IntoIterator<Item = Event>) -> Option<Event> {
-    lists
-        .into_iter()
-        .min_by_key(|list| (std::cmp::Reverse(list.created_at), list.id))
+    lists.into_iter().min_by_key(age)
+}
+
+/// Sorts the list to use first: the latest, or the lowest ID if two have the same time
+/// (NIP-01).
+fn age(list: &Event) -> (Reverse<Timestamp>, EventId) {
+    (Reverse(list.created_at), list.id)
+}
+
+/// The relays in a list. Empty if it has no usable address.
+pub(super) fn parse(list: &Event) -> Relays {
+    parse_tags(list.tags.iter().map(Tag::as_slice))
 }
 
 /// Reads the `r` tags. Invalid addresses are skipped, and a relay listed twice keeps its
 /// first position with both roles.
-fn parse<'a>(tags: impl IntoIterator<Item = &'a [String]>) -> Vec<(RelayAddress, RelayRole)> {
-    let mut relays: Vec<(RelayAddress, RelayRole)> = Vec::new();
+fn parse_tags<'a>(tags: impl IntoIterator<Item = &'a [String]>) -> Relays {
+    let mut relays: Relays = Vec::new();
     for tag in tags {
         let [name, address, rest @ ..] = tag else {
             continue;
@@ -74,7 +103,7 @@ mod tests {
             .iter()
             .map(|tag| tag.iter().map(ToString::to_string).collect())
             .collect();
-        parse(tags.iter().map(Vec::as_slice))
+        parse_tags(tags.iter().map(Vec::as_slice))
             .into_iter()
             .map(|(address, role)| (address.to_string(), role))
             .collect()
@@ -147,9 +176,12 @@ mod tests {
             list(&keys, 30, &["wss://new.example"]),
             list(&keys, 20, &["wss://middle.example"]),
         ];
-        let chosen = choose(lists, true).unwrap();
-        assert_eq!(chosen.len(), 1);
-        assert_eq!(chosen[0].0.as_str(), "wss://new.example");
+        let Choice::New(chosen, relays) = choose(lists.clone(), true, None) else {
+            panic!("there is a list");
+        };
+        assert_eq!(chosen, lists[1]);
+        assert_eq!(relays.len(), 1);
+        assert_eq!(relays[0].0.as_str(), "wss://new.example");
     }
 
     #[test]
@@ -165,21 +197,47 @@ mod tests {
     #[test]
     fn says_why_there_is_nothing_to_read() {
         let keys = Keys::generate();
-        assert_eq!(choose([], true), Err(Unavailable::NoRelayList));
-        assert_eq!(choose([], false), Err(Unavailable::SignInRelaysUnreachable));
+        assert_eq!(
+            choose([], true, None),
+            Choice::Nothing(None, Unavailable::NoRelayList)
+        );
+        assert_eq!(
+            choose([], false, None),
+            Choice::Nothing(None, Unavailable::SignInRelaysUnreachable)
+        );
         for relays in [&[][..], &["not an address"][..]] {
+            let unusable = list(&keys, 10, relays);
             assert_eq!(
-                choose([list(&keys, 10, relays)], true),
-                Err(Unavailable::NoUsableRelays)
+                choose([unusable.clone()], true, None),
+                Choice::Nothing(Some(unusable), Unavailable::NoUsableRelays)
             );
         }
         // An older usable list does not replace a newer empty one.
+        let (usable, empty) = (list(&keys, 10, &["wss://a.example"]), list(&keys, 20, &[]));
         assert_eq!(
-            choose(
-                [list(&keys, 10, &["wss://a.example"]), list(&keys, 20, &[])],
-                true
-            ),
-            Err(Unavailable::NoUsableRelays)
+            choose([usable, empty.clone()], true, None),
+            Choice::Nothing(Some(empty), Unavailable::NoUsableRelays)
+        );
+    }
+
+    #[test]
+    fn only_a_newer_list_replaces_the_saved_one() {
+        let keys = Keys::generate();
+        let [older, saved, newer] =
+            [10, 20, 30].map(|time| list(&keys, time, &["wss://a.example"]));
+        for lists in [vec![], vec![older], vec![saved.clone()]] {
+            assert_eq!(choose(lists, false, Some(&saved)), Choice::Saved);
+        }
+        assert!(matches!(
+            choose([newer.clone()], true, Some(&saved)),
+            Choice::New(chosen, _) if chosen == newer
+        ));
+
+        // A saved list without relays is still the user's newest.
+        let empty = list(&keys, 20, &[]);
+        assert_eq!(
+            choose([], false, Some(&empty)),
+            Choice::Nothing(None, Unavailable::NoUsableRelays)
         );
     }
 }

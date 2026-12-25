@@ -10,11 +10,14 @@ use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nodyn_core::account::{AccountState, shorten_npub, state_config};
-use nodyn_core::reader::{self, Reader, ReaderSettings, RelayState, Unavailable, Update};
+use nodyn_core::reader::{
+    self, About, Reader, ReaderSettings, RelayState, Request, Unavailable, Update,
+};
 use nodyn_core::session::{KeyringStore, Session, SessionStore};
 use nodyn_core::signer::{
     self, AuthUrlCallback, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
 };
+use nodyn_core::store::Accounts;
 
 /// Launch flags. Later this will carry `--open <id>` from the applet.
 #[derive(Debug, Clone, Default)]
@@ -39,6 +42,9 @@ impl fmt::Debug for Typed {
 enum Account {
     /// Loading the saved session and reconnecting at startup.
     Restoring,
+    /// Deleting the session and saved events. A new sign-in waits for this, so its events
+    /// are not deleted too.
+    SigningOut,
     SignedOut,
     /// Waiting for the signer after a pasted `bunker://` link.
     WaitingForBunker,
@@ -88,10 +94,9 @@ type SignInNumber = u64;
 #[derive(Default)]
 struct Reading {
     sign_in: SignInNumber,
-    // Nothing shows or uses these yet. That starts with the profile, note and relay views
-    // (threenine/workspace#186, #187, #190 and #191).
-    #[allow(dead_code)]
     reader: Option<Reader>,
+    // Nothing shows this yet. That starts with the loading and offline states
+    // (threenine/workspace#191).
     #[allow(dead_code)]
     unavailable: Option<Unavailable>,
     relays: Vec<RelayState>,
@@ -111,27 +116,69 @@ impl Reading {
             return;
         }
         match update {
-            Update::Started(reader) => self.reader = Some(reader),
-            Update::Unavailable(reason) => self.unavailable = Some(reason),
-            Update::Relays(relays) => self.relays = relays,
+            Update::Started(reader) => {
+                request_newest(&reader);
+                self.reader = Some(reader);
+            }
+            Update::Unavailable(reason) => {
+                self.unavailable = Some(reason);
+                self.relays.clear();
+            }
+            Update::Relays(relays) => {
+                // The first time, the requests made at the start are still waiting for these.
+                let changed = !self.relays.is_empty();
+                self.relays = relays;
+                if changed && let Some(reader) = &self.reader {
+                    request_newest(reader);
+                }
+            }
             Update::Relay(state) => {
                 if let Some(relay) = self.relays.iter_mut().find(|r| r.address == state.address) {
                     *relay = state;
                 }
             }
-            // Nothing is requested yet.
-            Update::Event { .. } | Update::Answered { .. } | Update::Finished(_) => {}
+            // The reader has saved these. Showing them starts with the profile and note
+            // views (threenine/workspace#186 and #187).
+            Update::Saved { .. }
+            | Update::Event { .. }
+            | Update::Deleted(_)
+            | Update::Answered { .. }
+            | Update::Finished(_) => {}
         }
     }
 }
 
+/// With `NODYN_TIMING` set, prints how long after launch saved events arrived, to check the
+/// startup target (under one second).
+fn log_timing(events: usize) {
+    if std::env::var_os("NODYN_TIMING").is_some() {
+        let elapsed = crate::LAUNCHED.elapsed().as_millis();
+        eprintln!("nodyn: {events} saved events after {elapsed} ms");
+    }
+}
+
+/// Asks for the user's own newest events: profile, follow list and relay list, then notes,
+/// then deletions. Separately, so many of one kind cannot crowd out another.
+fn request_newest(reader: &Reader) {
+    for (kinds, limit) in [(vec![0, 3, 10002], 10), (vec![1], 50), (vec![5], 500)] {
+        // `None` means reading has stopped, which ends the subscription too.
+        let _ = reader.request(Request {
+            about: About::FromUser,
+            kinds,
+            limit,
+            until: None,
+        });
+    }
+}
+
 /// Runs the reader for one sign-in. iced drops the stream when the subscription ends,
-/// which closes every relay connection.
+/// which closes every relay connection and the saved events.
 fn read_relays(
-    (sign_in, settings): &(SignInNumber, ReaderSettings),
+    (sign_in, settings, accounts): &(SignInNumber, ReaderSettings, Accounts),
 ) -> impl Stream<Item = Message> + use<> {
     let sign_in = *sign_in;
-    reader::read(settings.clone()).map(move |update| Message::Reading(sign_in, update))
+    reader::read(settings.clone(), accounts.clone())
+        .map(move |update| Message::Reading(sign_in, update))
 }
 
 /// What the app found in the keyring at startup.
@@ -142,7 +189,7 @@ pub enum Loaded {
         npub: String,
         session: Session,
     },
-    /// The session cannot be used and has been deleted.
+    /// The session cannot be used and has been deleted, with any saved events.
     Discarded(SignInError),
     KeyringFailed(SignInError),
 }
@@ -165,7 +212,8 @@ pub enum Message {
     Retry,
     Reconnected(Attempt, Result<RemoteSigner, SignInError>),
     SignOut,
-    SignedOut(Result<(), SignInError>),
+    /// Holds what could not be deleted, for the user.
+    SignedOut(Result<(), String>),
     Reading(SignInNumber, Update),
     DismissError,
 }
@@ -181,6 +229,8 @@ pub struct App {
     /// The current attempt. Results from any other attempt are stale.
     attempt: Attempt,
     reading: Reading,
+    /// Where events are saved.
+    accounts: Accounts,
 }
 
 impl cosmic::Application for App {
@@ -200,6 +250,11 @@ impl cosmic::Application for App {
 
     fn init(core: cosmic::Core, _flags: Flags) -> (Self, Task<cosmic::Action<Message>>) {
         let title = core.set_title(None, nodyn_core::NAME.to_string());
+        let accounts = Accounts::in_data_folder();
+        let load = cosmic::task::future({
+            let accounts = accounts.clone();
+            async move { Message::Loaded(load_session(&accounts).await) }
+        });
         let app = Self {
             core,
             account: Account::Restoring,
@@ -209,8 +264,8 @@ impl cosmic::Application for App {
             pending: None,
             attempt: 0,
             reading: Reading::default(),
+            accounts,
         };
-        let load = cosmic::task::future(async { Message::Loaded(load_session().await) });
         (app, Task::batch([title, crate::theme::load_fonts(), load]))
     }
 
@@ -220,7 +275,14 @@ impl cosmic::Application for App {
             Account::SignedIn {
                 reader: Some(settings),
                 ..
-            } => Subscription::run_with((self.reading.sign_in, settings.clone()), read_relays),
+            } => Subscription::run_with(
+                (
+                    self.reading.sign_in,
+                    settings.clone(),
+                    self.accounts.clone(),
+                ),
+                read_relays,
+            ),
             _ => Subscription::none(),
         }
     }
@@ -237,6 +299,7 @@ impl cosmic::Application for App {
     fn view(&self) -> Element<'_, Message> {
         let content = match &self.account {
             Account::Restoring => waiting("Loading your sign-in…", None),
+            Account::SigningOut => waiting("Signing out…", None),
             Account::SignedOut => self.sign_in_view(),
             Account::WaitingForBunker => waiting(
                 "Waiting for your signer. Approve the connection there if it asks.",
@@ -301,30 +364,33 @@ impl cosmic::Application for App {
                 self.stop_pending();
                 // A reconnect error means nothing on the sign-in page.
                 self.error = None;
-                let signer = match std::mem::replace(&mut self.account, Account::SignedOut) {
+                let signer = match std::mem::replace(&mut self.account, Account::SigningOut) {
                     Account::SignedIn {
                         link: Link::Connected(signer),
                         ..
                     } => Some(signer),
                     _ => None,
                 };
-                self.reading.reset();
-                publish_account(None);
-                return cosmic::task::future(async move {
-                    if let Some(signer) = signer {
-                        signer.shutdown().await;
-                    }
-                    Message::SignedOut(KeyringStore.clear().await)
-                });
+                return self.end_session(signer);
             }
             Message::SignedOut(result) => {
+                self.account = Account::SignedOut;
                 if let Err(error) = result {
-                    self.error = Some(format!(
-                        "Signed out, but the saved sign-in could not be deleted. {error}"
-                    ));
+                    // Keep the reason the session ended, if there is one.
+                    let reason = self
+                        .error
+                        .take()
+                        .map(|e| format!("{e} "))
+                        .unwrap_or_default();
+                    self.error = Some(format!("{reason}{error}"));
                 }
             }
-            Message::Reading(sign_in, update) => self.reading.update(sign_in, update),
+            Message::Reading(sign_in, update) => {
+                if let Update::Saved { events, .. } = &update {
+                    log_timing(events.len());
+                }
+                self.reading.update(sign_in, update);
+            }
             Message::DismissError => self.error = None,
         }
         Task::none()
@@ -357,6 +423,22 @@ impl App {
             link,
             reader: session.reader_settings(),
         };
+    }
+
+    /// Stops reading, then deletes the saved events and the session. The sign-in page shows
+    /// when that is done.
+    fn end_session(&mut self, signer: Option<RemoteSigner>) -> Task<cosmic::Action<Message>> {
+        // Ends the subscription, so the reader closes the saved events.
+        self.account = Account::SigningOut;
+        self.reading.reset();
+        publish_account(None);
+        let accounts = self.accounts.clone();
+        cosmic::task::future(async move {
+            if let Some(signer) = signer {
+                signer.shutdown().await;
+            }
+            Message::SignedOut(delete_session(&accounts, &KeyringStore).await)
+        })
     }
 
     /// Shows the sign-in page, with an optional error, and tells the applet.
@@ -463,11 +545,8 @@ impl App {
         match result {
             Ok(signer) => *link = Link::Connected(signer),
             Err(error) if error.ends_session() => {
-                self.sign_out_locally(Some(error));
-                return Task::future(async {
-                    let _ = KeyringStore.clear().await;
-                })
-                .discard();
+                self.error = Some(error.to_string());
+                return self.end_session(None);
             }
             Err(error) => {
                 *link = Link::after_failure(&error);
@@ -650,8 +729,44 @@ async fn sign_in(result: Result<SignedIn, SignInError>) -> Result<SignedIn, Sign
     Ok(signed_in)
 }
 
-/// Reads the saved session. Reconnecting happens afterwards, in the background.
-async fn load_session() -> Loaded {
+/// Deletes the saved events, then the session. In that order, stopping in between never
+/// leaves saved events with nobody signed in. Tries both, and says what is left.
+async fn delete_session(accounts: &Accounts, store: &impl SessionStore) -> Result<(), String> {
+    let mut left = Vec::new();
+    if let Err(error) = accounts.remove_all_except(None).await {
+        left.push(format!(
+            "Signed out, but your saved events could not be deleted. {error}"
+        ));
+    }
+    if let Err(error) = store.clear().await {
+        left.push(format!(
+            "Signed out, but the saved sign-in could not be deleted. {error}"
+        ));
+    }
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(left.join(" "))
+    }
+}
+
+/// Reads the saved session, and deletes events saved for anyone else, in case an earlier
+/// sign-out was cut short. Reconnecting happens afterwards, in the background.
+async fn load_session(accounts: &Accounts) -> Loaded {
+    let loaded = find_session().await;
+    let keep = match &loaded {
+        Loaded::Session { session, .. } => Some(session.public_key()),
+        Loaded::NoSession | Loaded::Discarded(_) => None,
+        // Someone may still be signed in.
+        Loaded::KeyringFailed(_) => return loaded,
+    };
+    if let Err(error) = accounts.remove_all_except(keep).await {
+        eprintln!("nodyn: could not delete old saved events: {error}");
+    }
+    loaded
+}
+
+async fn find_session() -> Loaded {
     match KeyringStore.load().await {
         Ok(Some(session)) => {
             if let Some(npub) = session.npub() {
@@ -699,6 +814,7 @@ fn publish_account(npub: Option<String>) {
 #[cfg(test)]
 mod tests {
     use nodyn_core::reader::{Connection, RelayAddress, RelayRole};
+    use nodyn_core::session::MemoryStore;
 
     use super::*;
 
@@ -748,6 +864,34 @@ mod tests {
 
         reading.update(1, Update::Relays(relays.clone()));
         assert_eq!(reading.relays, relays);
+    }
+
+    /// Reads for real, from a relay address nothing listens on.
+    #[tokio::test]
+    async fn asks_for_the_users_events_when_reading_starts() {
+        let key = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
+        let settings = ReaderSettings::new(key, []).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at(folder.path().join("accounts"));
+        let mut reading = Reading::default();
+        let mut updates = Box::pin(reader::read(settings, accounts.clone()));
+        let mut saved = 0;
+        while reading.unavailable.is_none() || saved < 3 {
+            let update = updates.next().await.unwrap();
+            saved += usize::from(matches!(update, Update::Saved { .. }));
+            reading.update(0, update);
+        }
+        assert_eq!(saved, 3);
+
+        let store = MemoryStore::default();
+        drop(updates);
+        assert_eq!(delete_session(&accounts, &store).await, Ok(()));
+        assert_eq!(
+            std::fs::read_dir(folder.path().join("accounts"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]

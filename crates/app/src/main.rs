@@ -3,7 +3,12 @@
 mod app;
 mod theme;
 
+/// When Nodyn was launched. Read first thing in `main`.
+static LAUNCHED: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
 fn main() -> cosmic::iced::Result {
+    std::sync::LazyLock::force(&LAUNCHED);
     let settings = cosmic::app::Settings::default()
         .theme(theme::brand_for_system())
         .size_limits(

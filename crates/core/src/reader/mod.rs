@@ -2,8 +2,12 @@
 //!
 //! [`read`] looks for the signed-in user's relay list (NIP-65, kind 10002) on the relays
 //! they signed in with, connects to exactly the relays in it, and fetches what the app
-//! asks for through a [`Reader`]. There are no default relays: without a list, nothing is
+//! asks for through a [`Reader`]. There are no default relays: without a list, no relay is
 //! read and [`Update::Unavailable`] says why.
+//!
+//! Each request is answered from the [`store`](crate::store) first, then from the relays,
+//! and what they return is saved. The relay list is saved too, so later starts connect at
+//! once and look for a newer list meanwhile.
 //!
 //! It needs only the public key, so it works while the signer is offline. It never
 //! publishes anything and never answers a relay's sign-in request (NIP-42).
@@ -18,7 +22,10 @@ use futures::Stream;
 use nostr::prelude::{Event as NostrEvent, PublicKey, RelayUrl, Tag};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::store::Accounts;
+
 mod client;
+mod recorder;
 mod relay_list;
 #[cfg(test)]
 mod tests;
@@ -118,7 +125,7 @@ pub enum RelayFailure {
     Refused(String),
 }
 
-/// Why nothing can be read.
+/// Why nothing can be read from relays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unavailable {
     /// The sign-in relays answered, but none has a relay list for the user. One may
@@ -200,10 +207,10 @@ impl Reader {
         }
     }
 
-    /// Asks for events. They arrive as [`Update`]s with the returned ID, once the relay
-    /// list has been found.
+    /// Asks for events. They arrive as [`Update`]s with the returned ID: saved ones at once,
+    /// and the rest once the relay list has been found.
     ///
-    /// `None` if reading has stopped or is [`Unavailable`].
+    /// `None` if reading has stopped.
     #[must_use = "the ID is needed to recognise the results"]
     pub fn request(&self, request: Request) -> Option<RequestId> {
         let id = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
@@ -212,29 +219,46 @@ impl Reader {
 }
 
 /// What the reader reports.
+///
+/// Each request gets [`Saved`](Self::Saved), then any number of [`Event`](Self::Event) and
+/// [`Answered`](Self::Answered), then [`Finished`](Self::Finished).
 #[derive(Debug, Clone)]
 pub enum Update {
-    /// Always first. Requests made now wait for the relay list.
+    /// Always first. Requests made now are answered from the store without waiting.
     Started(Reader),
-    /// Nothing can be read. This is the last update.
+    /// Relays cannot be read. Requests are still answered from the store.
     Unavailable(Unavailable),
-    /// The user's relays, in the order they are listed.
+    /// The user's relays, in the order they are listed. Sent again if a newer list has
+    /// different relays. Unfinished requests have then finished early, so ask again.
     Relays(Vec<RelayState>),
     /// One of those relays changed.
     Relay(RelayState),
-    /// A new event. Sent once per request, however many relays return it.
+    /// The saved events for a request, newest first. Always sent, even if there are none.
+    Saved {
+        request: RequestId,
+        events: Vec<Event>,
+    },
+    /// An event from a relay that was not in [`Saved`](Self::Saved). Sent once per request,
+    /// however many relays return it. Left out if it is deleted or a newer version is saved.
     Event {
         request: RequestId,
         event: Box<Event>,
     },
-    /// One relay has finished with a request. Holds how many events it returned.
+    /// Hex IDs of events their author has deleted. Stop showing them. They may be from any
+    /// request.
+    Deleted(Vec<String>),
+    /// One relay has finished with a request.
     Answered {
         request: RequestId,
         relay: RelayAddress,
+        /// How many events it returned, including ones already saved.
         result: Result<u64, RelayFailure>,
+        /// The Unix time of the oldest event it returned. Page back from this rather than
+        /// from the oldest event shown: saved events can be older than ones not fetched yet.
+        oldest: Option<u64>,
     },
-    /// Every relay has finished with a request. If the user has no relay with the role
-    /// it needs, this comes without any [`Answered`](Self::Answered).
+    /// Every relay has finished with a request. If there is no relay to ask, this comes
+    /// without any [`Answered`](Self::Answered).
     Finished(RequestId),
 }
 
@@ -280,7 +304,10 @@ impl ReaderSettings {
 }
 
 /// Starts reading when first polled, on the current Tokio runtime. Dropping the stream
-/// stops everything and closes every connection.
-pub fn read(settings: ReaderSettings) -> impl Stream<Item = Update> + Send + 'static {
-    client::read(settings, client::Timeouts::default())
+/// stops everything and closes every connection, then the user's database in `accounts`.
+pub fn read(
+    settings: ReaderSettings,
+    accounts: Accounts,
+) -> impl Stream<Item = Update> + Send + 'static {
+    client::read(settings, accounts, client::Timeouts::default())
 }

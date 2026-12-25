@@ -40,6 +40,12 @@ impl Session {
             .and_then(|pk| pk.to_bech32().ok())
     }
 
+    /// The signed-in user's public key, hex.
+    #[must_use]
+    pub fn public_key(&self) -> &str {
+        &self.user_public_key
+    }
+
     /// What the relay reader needs from this session: the user's public key and the
     /// sign-in relays. The client key and the bunker URI stay here.
     ///

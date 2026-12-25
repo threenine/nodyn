@@ -18,13 +18,22 @@ architecture or branch work.
 - `nodyn-core`'s `signer` feature (NIP-46 via `nostr-connect`, keyring via `oo7`) is enabled
   only by the app. The applet must not enable it: it reads the signed-in `npub` from the shared
   account state (`nodyn_core::account`) and never talks to a signer.
-- `nodyn-core`'s `reader` feature (reading from relays via `nostr-sdk`) is also enabled only by
+- `nodyn-core`'s `reader` feature (reading from relays via `nostr-sdk`, and saving events
+  via `nostr-sqlite`) is also enabled only by
   the app. The applet must link no Nostr crate: `cargo tree -p nodyn-applet -e normal` should
   show none. The reader needs only the public key, so reading works while the signer is offline.
 - Read only from the relays in the user's own relay list (NIP-65, kind 10002). There are no
   default relays. The relays used for sign-in are asked for that list and nothing else, unless
   they are in it. Leave the SDK's gossip option off, because it connects to other relays.
-- No `nostr` or `nostr-sdk` type may appear in the public API of `nodyn_core::reader`.
+- No `nostr`, `nostr-sdk` or `nostr-sqlite` type may appear in the public API of
+  `nodyn_core::reader` or `nodyn_core::store`.
+- `nodyn_core::store` keeps the user's events in
+  `~/.local/share/io.threenine.Nodyn/accounts/<public key>/events.sqlite3`. Only the reader's
+  recorder task opens it, and only `Accounts::remove_all_except` deletes it, after it is closed.
+  It holds the user's own kinds 0, 1, 3, 5 and 10002 and other people's kind 0, and never a
+  secret. Add a kind in `Database::keeps` only when a view needs it.
+- Nodyn applies deletions (NIP-09) itself, in `store/database.rs`. Leave `nostr-sqlite`'s own
+  handling off: it lets a deleted note back in if the deletion arrived first.
 - libcosmic is pinned by `rev` in the root `Cargo.toml`. Bump it in its own pull request, never
   with feature work. Commit `Cargo.lock`.
 - The applet must not enable libcosmic's `wgpu` feature, so it renders with tiny-skia. Release

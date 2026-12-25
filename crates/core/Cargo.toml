@@ -13,9 +13,18 @@ default = []
 # NIP-46 remote signing and the keyring session store. The app enables this; the
 # applet does not, so it never links nostr-sdk or talks to a signer.
 signer = ["dep:nostr", "dep:nostr-connect", "dep:oo7", "dep:serde_json", "dep:tokio"]
-# Reading from the user's relays. Separate from `signer`, because it needs only the
-# public key. The app enables this; the applet does not.
-reader = ["dep:futures", "dep:nostr", "dep:nostr-sdk", "dep:tokio"]
+# Reading from the user's relays, and the local store of what was read. Separate from
+# `signer`, because it needs only the public key. The app enables this; the applet does not.
+reader = [
+    "dep:dirs",
+    "dep:futures",
+    "dep:nostr",
+    "dep:nostr-database",
+    "dep:nostr-sdk",
+    "dep:nostr-sqlite",
+    "dep:rusqlite",
+    "dep:tokio",
+]
 
 [dependencies]
 cosmic-config.workspace = true
@@ -29,14 +38,21 @@ nostr = { version = "0.45.10", optional = true }
 nostr-connect = { version = "=0.45.4", optional = true }
 # Pinned exactly for the same reason, and kept behind the types in `reader`.
 nostr-sdk = { version = "=0.45.7", optional = true }
+# The local store. Pinned exactly and kept behind the types in `store`.
+nostr-database = { version = "0.45.2", optional = true }
+nostr-sqlite = { version = "=0.45.2", optional = true }
+# The version `nostr-sqlite` uses, so one copy of SQLite is linked. Only checks files.
+rusqlite = { version = "0.38", optional = true }
+dirs = { version = "7", optional = true }
 oo7 = { version = "0.7.3", optional = true, default-features = false, features = ["tokio", "native_crypto"] }
 serde_json = { version = "1", optional = true }
-tokio = { version = "1", optional = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", optional = true, features = ["fs", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 # `local-relay` is for tests only.
 nostr-sdk = { version = "=0.45.7", features = ["local-relay"] }
-tokio = { version = "1", features = ["macros", "net", "rt"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt", "test-util"] }
 tokio-tungstenite = "0.28"
 
 [lints]
