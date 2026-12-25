@@ -1,0 +1,129 @@
+//! The column of buttons on the left: one for each view, then Refresh and Account.
+
+use cosmic::iced::{Alignment, Background, Length};
+use cosmic::prelude::*;
+use cosmic::widget::{self, Id, button, icon};
+
+use super::card;
+use crate::app::Message;
+use crate::theme::colours;
+use crate::views::{Home, Panel, View};
+
+const PADDING: f32 = 8.0;
+const SPACING: f32 = 4.0;
+const ITEM_HEIGHT: f32 = 60.0;
+/// The five items, with the gaps between them and around the space that pushes the last two
+/// to the bottom.
+const ITEMS_HEIGHT: f32 = 5.0 * ITEM_HEIGHT + 5.0 * SPACING + 2.0 * PADDING;
+
+/// The Account button. Focus returns here when a panel closes.
+pub fn account_button() -> Id {
+    Id::new("toolbar-account")
+}
+
+/// `height` is the space available. The items scroll if they need more.
+pub fn toolbar<'a>(home: Home, wide: bool, height: f32) -> Element<'a, Message> {
+    // Less at the sides when narrow, or the focus ring touches the longest labels.
+    let (width, sides) = if wide { (88.0, PADDING) } else { (76.0, 4.0) };
+    let view = |view: View, id, svg| {
+        let current = home.panel.is_none() && home.view == view;
+        item(view.name(), id, svg, current, Message::Show(view))
+    };
+    let items = widget::Column::new()
+        .spacing(SPACING)
+        .padding([PADDING, sides])
+        .push(view(
+            View::Notes,
+            Id::new("toolbar-notes"),
+            include_bytes!("../../../../resources/icons/toolbar/notes.svg"),
+        ))
+        .push(view(
+            View::Following,
+            Id::new("toolbar-following"),
+            include_bytes!("../../../../resources/icons/toolbar/following.svg"),
+        ))
+        .push(view(
+            View::Followers,
+            Id::new("toolbar-followers"),
+            include_bytes!("../../../../resources/icons/toolbar/followers.svg"),
+        ))
+        // Not `Length::Fill`, which has no meaning inside something that scrolls.
+        .push(widget::Space::new().height((height - ITEMS_HEIGHT).max(0.0)))
+        .push(item(
+            "Refresh",
+            Id::new("toolbar-refresh"),
+            include_bytes!("../../../../resources/icons/toolbar/refresh.svg"),
+            false,
+            Message::Refresh,
+        ))
+        .push(item(
+            "Account",
+            account_button(),
+            include_bytes!("../../../../resources/icons/toolbar/account.svg"),
+            home.panel == Some(Panel::Account),
+            Message::OpenAccount,
+        ));
+    widget::container(card(widget::scrollable(items).height(Length::Fill)))
+        .width(width)
+        .into()
+}
+
+fn item<'a>(
+    label: &'a str,
+    id: Id,
+    svg: &'static [u8],
+    current: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let mut text = widget::text::caption(label);
+    if current {
+        text = text.font(cosmic::font::bold());
+    }
+    let content = widget::Column::new()
+        .spacing(4)
+        .align_x(Alignment::Center)
+        // Symbolic, so it takes the button's colour.
+        .push(icon::from_svg_bytes(svg).symbolic(true).icon().size(20))
+        .push(text);
+    button::custom(
+        widget::container(content)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .id(id)
+    .padding(0)
+    .width(Length::Fill)
+    .height(ITEM_HEIGHT)
+    .class(class(current))
+    .on_press(on_press)
+    .into()
+}
+
+fn class(current: bool) -> cosmic::theme::Button {
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| style(theme, current, current, focused)),
+        disabled: Box::new(move |theme| style(theme, current, current, false)),
+        hovered: Box::new(move |focused, theme| style(theme, current, true, focused)),
+        pressed: Box::new(move |focused, theme| style(theme, current, true, focused)),
+    }
+}
+
+fn style(theme: &cosmic::Theme, current: bool, filled: bool, focused: bool) -> button::Style {
+    let colours = colours(theme);
+    let text = if current {
+        colours.selected_text
+    } else {
+        colours.secondary_text
+    };
+    let mut style = button::Style::new();
+    style.border_radius = 10.0.into();
+    style.background = filled.then_some(Background::Color(colours.selected_background));
+    style.text_color = Some(text);
+    style.icon_color = Some(text);
+    if focused {
+        // Drawn inside the button, so scrolling never cuts it off.
+        style.border_width = 2.0;
+        style.border_color = colours.selected_text;
+    }
+    style
+}

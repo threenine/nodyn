@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use cosmic::cosmic_theme::palette::{Srgb, Srgba};
 use cosmic::cosmic_theme::{ThemeBuilder, ThemeMode};
+use cosmic::iced::Color;
+use cosmic::iced::widget::text;
 
 /// The brand typeface. Bundled, so it looks the same where it is not installed.
 pub const FONT_FAMILY: &str = "Open Sans";
@@ -23,6 +25,8 @@ pub const FONTS: [&[u8]; 3] = [
 
 /// Corporate Orange, `orange-500`: the accent on dark grounds.
 const ORANGE_500: u32 = 0x00f9_7316;
+/// `orange-400`: selected text on dark grounds.
+const ORANGE_400: u32 = 0x00fb_923c;
 /// `orange-700`: the accent on light grounds. `orange-500` fails WCAG AA there.
 const ORANGE_700: u32 = 0x00c2_410c;
 /// Corporate Black, `neutral-900`: the one dark ground.
@@ -35,6 +39,50 @@ const ORANGE_50: u32 = 0x00ff_f7ed;
 const WHITE: u32 = 0x00ff_ffff;
 /// A pure grey, so the neutral scale carries no blue tint.
 const NEUTRAL_500: u32 = 0x0073_7373;
+/// Secondary text on light grounds.
+const NEUTRAL_600: u32 = 0x0052_5252;
+/// The selected background on light grounds.
+const NEUTRAL_100: u32 = 0x00f5_f5f5;
+/// Secondary text on dark grounds. Not in the palette: from the approved design.
+const GREY_B0: u32 = 0x00b0_b0b0;
+/// The selected background on dark grounds. Not in the palette: from the approved design.
+const GREY_33: u32 = 0x0033_3333;
+
+/// Colours libcosmic's theme has no close enough match for. Its own selected background
+/// leaves the accent colour just under WCAG AA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Colours {
+    /// Text that supports other text, and toolbar items that are not selected.
+    pub secondary_text: Color,
+    pub selected_background: Color,
+    pub selected_text: Color,
+}
+
+/// Those colours for the theme in use.
+pub fn colours(theme: &cosmic::Theme) -> Colours {
+    let [secondary_text, selected_background, selected_text] =
+        colour_values(theme.cosmic().is_dark).map(|hex| rgba(hex).into());
+    Colours {
+        secondary_text,
+        selected_background,
+        selected_text,
+    }
+}
+
+/// Secondary text, selected background and selected text.
+const fn colour_values(is_dark: bool) -> [u32; 3] {
+    if is_dark {
+        [GREY_B0, GREY_33, ORANGE_400]
+    } else {
+        [NEUTRAL_600, NEUTRAL_100, ORANGE_700]
+    }
+}
+
+/// For text in the secondary colour.
+pub const SECONDARY_TEXT: cosmic::theme::Text = cosmic::theme::Text::Custom(|theme| text::Style {
+    color: Some(colours(theme).secondary_text),
+    ..text::Catalog::style(theme, &cosmic::theme::Text::Default)
+});
 
 /// The threenine theme for the given mode.
 pub fn brand(is_dark: bool) -> cosmic::Theme {
@@ -115,6 +163,17 @@ mod tests {
         assert!(contrast(ORANGE_500, NEUTRAL_900) >= 4.5);
         assert!(contrast(ORANGE_700, ORANGE_50) >= 4.5);
         assert!(contrast(ORANGE_700, WHITE) >= 4.5);
+    }
+
+    #[test]
+    fn selected_and_secondary_text_pass_wcag_aa() {
+        for (is_dark, panel) in [(true, NEUTRAL_800), (false, WHITE)] {
+            let [secondary, background, selected] = colour_values(is_dark);
+            assert!(contrast(selected, background) >= 4.5);
+            // Hovering an item gives it the selected background too.
+            assert!(contrast(secondary, background) >= 4.5);
+            assert!(contrast(secondary, panel) >= 4.5);
+        }
     }
 
     #[test]

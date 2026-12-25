@@ -2,6 +2,8 @@
 
 mod app;
 mod theme;
+mod views;
+mod widgets;
 
 /// When Nodyn was launched. Read first thing in `main`.
 static LAUNCHED: std::sync::LazyLock<std::time::Instant> =
@@ -14,7 +16,8 @@ fn main() -> cosmic::iced::Result {
         .size_limits(
             cosmic::iced::Limits::NONE
                 .min_width(360.0)
-                .min_height(240.0),
+                // Below this, the toolbar's items no longer all fit.
+                .min_height(440.0),
         );
 
     // A second launch is passed to the running window over D-Bus activation.
