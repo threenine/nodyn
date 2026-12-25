@@ -1,10 +1,12 @@
 //! Uses widgets over several views, without a display. `Simulator` keeps to one view, and
 //! cannot move the keyboard focus.
 
-use cosmic::iced::core::renderer::Headless;
+use cosmic::iced::core::renderer::{Headless, Style};
 use cosmic::iced::core::widget::operation::{Operation, Outcome, black_box};
 use cosmic::iced::core::{Settings, clipboard, keyboard::key::Named, time::Instant, window};
-use cosmic::iced::{Point, Rectangle, Size, event::Event, futures::executor::block_on, mouse};
+use cosmic::iced::{
+    Color, Point, Rectangle, Size, event::Event, futures::executor::block_on, mouse,
+};
 use cosmic::prelude::*;
 use cosmic::widget::Id;
 use iced_test::runtime::{UserInterface, user_interface::Cache};
@@ -117,6 +119,40 @@ impl Screen {
             y: -distance,
         };
         self.events(view, [Event::Mouse(mouse::Event::WheelScrolled { delta })])
+    }
+
+    /// Draws it in the dark theme, and counts the pixels of one colour.
+    pub fn count_pixels<'a, M: 'a>(
+        &mut self,
+        view: impl Into<Element<'a, M>>,
+        colour: [u8; 3],
+    ) -> usize {
+        let theme = theme::brand(true);
+        // Whole, because the tests use whole sizes.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let size = Size::new(self.size.width as u32, self.size.height as u32);
+        self.with(view, |ui, renderer| {
+            let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            let cursor = mouse::Cursor::Unavailable;
+            let _ = ui.update(
+                &[redraw],
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            let style = Style {
+                text_color: Color::WHITE,
+                icon_color: Color::WHITE,
+                scale_factor: 1.0,
+            };
+            ui.draw(renderer, &theme, &style, cursor);
+            let pixels = renderer.screenshot(size, 1.0, Color::BLACK);
+            pixels
+                .chunks(4)
+                .filter(|pixel| pixel[..3] == colour)
+                .count()
+        })
     }
 
     /// Runs an operation, and any that follow from it, then redraws, as the app would.

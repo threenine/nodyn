@@ -9,6 +9,9 @@
 //! and what they return is saved. The relay list is saved too, so later starts connect at
 //! once and look for a newer list meanwhile.
 //!
+//! The user's own picture is the one thing that does not come from a relay. It is downloaded from
+//! the address in their newest profile, and saved: see [`picture`](crate::picture).
+//!
 //! It needs only the public key, so it works while the signer is offline. It never
 //! publishes anything and never answers a relay's sign-in request (NIP-42).
 //!
@@ -22,11 +25,13 @@ use futures::Stream;
 use nostr::prelude::{Event as NostrEvent, PublicKey, RelayUrl, Tag};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::picture::{Network, Picture};
 use crate::profile::PersonKey;
 use crate::store::{Accounts, NotesOf};
 
 mod client;
 mod followers;
+mod picture;
 mod recorder;
 mod relay_list;
 #[cfg(test)]
@@ -287,7 +292,8 @@ impl Reader {
 
     /// Connects again to every relay that has dropped or stopped answering, without waiting for
     /// the next automatic attempt. Looks for the relay list again if there is none to use, or if
-    /// nobody answered the last time. Requests made after this wait for both.
+    /// nobody answered the last time. Requests made after this wait for both. Tries again to
+    /// download the user's picture too, if that failed.
     pub fn reconnect(&self) {
         // Fails only if reading has stopped.
         let _ = self.ask(Ask::Reconnect);
@@ -316,6 +322,9 @@ pub enum Update {
     /// When these notes were last looked for before now, as a Unix time. Not sent if that is not
     /// known.
     LastChecked(NotesOf, u64),
+    /// The user's own picture, or `None` if there is none to show any more. Sent without being
+    /// asked for: first the saved one, then whenever it changes.
+    Picture(Option<Picture>),
     /// Relays cannot be read. Requests are still answered from the store.
     Unavailable(Unavailable),
     /// The user's relays, in the order they are listed. Sent again if a newer list has
@@ -410,5 +419,10 @@ pub fn read(
     settings: ReaderSettings,
     accounts: Accounts,
 ) -> impl Stream<Item = Update> + Send + 'static {
-    client::read(settings, accounts, client::Timeouts::default())
+    client::read(
+        settings,
+        accounts,
+        client::Timeouts::default(),
+        Network::default(),
+    )
 }

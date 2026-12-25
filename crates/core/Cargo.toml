@@ -26,6 +26,10 @@ signer = [
 reader = [
     "dep:dirs",
     "dep:futures",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:image",
     "dep:nostr",
     "dep:nostr-database",
     "dep:nostr-sdk",
@@ -33,7 +37,10 @@ reader = [
     "dep:rusqlite",
     "dep:serde_json",
     "dep:tokio",
+    "dep:tokio-rustls",
     "dep:unicode-normalization",
+    "dep:url",
+    "dep:webpki-roots",
 ]
 
 [dependencies]
@@ -58,9 +65,21 @@ oo7 = { version = "0.7.3", optional = true, default-features = false, features =
 serde_json = { version = "1", optional = true }
 # Tells combining marks from other characters, to clean up names and notes.
 unicode-normalization = { version = "0.1", optional = true }
-tokio = { version = "1", optional = true, features = ["fs", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", optional = true, features = ["fs", "macros", "net", "rt", "sync", "time"] }
+# Download the user's own picture. `hyper` does not open connections itself, so Nodyn connects to
+# the network address it has checked. The TLS crates are the ones the relay connections use.
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", optional = true, features = ["client", "http1"] }
+hyper-util = { version = "0.1", optional = true, default-features = false, features = ["tokio"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+url = { version = "2", optional = true }
+webpki-roots = { version = "1", optional = true }
+# The version libcosmic uses. Each format is one more that a stranger's file can be in.
+image = { version = "0.25", optional = true, default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 
 [dev-dependencies]
+# Makes certificates for a web server on this computer.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 # `local-relay` is for tests only.
 nostr-sdk = { version = "=0.45.7", features = ["local-relay"] }
 tempfile = "3"

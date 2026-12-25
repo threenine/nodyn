@@ -13,7 +13,8 @@ use nostr_sqlite::store::NostrSqlite;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tokio::sync::OwnedMutexGuard;
 
-use super::{Accounts, NotesOf, remove_database};
+use super::{Accounts, NotesOf, SavedPicture, picture, remove_database};
+use crate::picture::{Address, Picture};
 
 const FILE_NAME: &str = "events.sqlite3";
 
@@ -154,6 +155,33 @@ impl Database {
     pub async fn relay_list(&mut self) -> Option<Event> {
         let filter = Filter::new().author(self.user).kind(Kind::RelayList);
         self.find(filter.limit(1)).await.into_iter().next()
+    }
+
+    /// Where the user's picture is, by their newest saved profile. Never anyone else's.
+    pub async fn picture_address(&mut self) -> Option<Address> {
+        let filter = Filter::new().author(self.user).kind(Kind::Metadata);
+        let profile = self.find(filter.limit(1)).await.into_iter().next()?;
+        Address::in_profile(&profile.content)
+    }
+
+    /// The saved picture, if it came from `address`. Any other is deleted.
+    pub async fn picture(&self, address: Option<&Address>) -> Option<SavedPicture> {
+        let (folder, address) = (self.folder.clone()?, address.cloned());
+        tokio::task::spawn_blocking(move || picture::load(&folder, address.as_ref()))
+            .await
+            .ok()?
+    }
+
+    pub async fn save_picture(&self, address: &Address, picture: &Picture) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let (address, picture) = (address.clone(), picture.clone());
+        let saved =
+            tokio::task::spawn_blocking(move || picture::save(&folder, &address, &picture)).await;
+        if let Err(error) = saved.unwrap_or_else(|error| Err(io::Error::other(error))) {
+            eprintln!("nodyn: could not save the picture: {error}");
+        }
     }
 
     /// The saved notes by the people the user follows, newest first.

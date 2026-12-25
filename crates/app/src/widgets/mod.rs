@@ -20,7 +20,7 @@ mod tabs;
 pub mod testing;
 mod toolbar;
 
-pub use avatar::avatar;
+pub use avatar::{Whose, avatar};
 pub use long_list::{LongList, Scroll};
 pub use note_text::NoteText;
 pub use panel::{card, panel};

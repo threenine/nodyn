@@ -4,7 +4,8 @@
 //! [`Accounts`]. The reader does all the saving and reading, through `Database`. The app only
 //! says where the folders are and when to delete them.
 //!
-//! A second database there says who follows the user, but not what else is in their lists.
+//! A second database there says who follows the user, but not what else is in their lists. A small
+//! copy of the user's own picture is there too.
 //!
 //! Only public information is stored: never a bunker link, a client key or any other secret.
 //!
@@ -22,11 +23,13 @@ use tokio::time::timeout;
 
 mod database;
 mod followers;
+mod picture;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use database::{Database, Saved};
 pub(crate) use followers::{FollowList, Followers, Known, Searched};
+pub(crate) use picture::SavedPicture;
 
 /// How long to wait for the reader to close its database before giving up on deleting it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);

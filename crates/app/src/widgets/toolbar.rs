@@ -1,12 +1,13 @@
 //! The column of buttons on the left: one for each view, then Refresh and Account.
 
+use cosmic::iced::core::image::Handle;
 use cosmic::iced::{Alignment, Background, Length};
 use cosmic::prelude::*;
 use cosmic::widget::{self, Id, button};
 
 use nodyn_core::profile::PersonKey;
 
-use super::{avatar, card};
+use super::{Whose, avatar, card};
 use crate::app::Message;
 use crate::theme::colours;
 use crate::views::{Home, Panel, View};
@@ -34,7 +35,14 @@ pub fn toolbar_width(wide: bool) -> f32 {
 }
 
 /// `height` is the space available. The items scroll if they need more.
-pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Element<'a, Message> {
+/// `picture` is the user's, if they have one.
+pub fn toolbar<'a>(
+    home: Home,
+    user: PersonKey,
+    picture: Option<&Handle>,
+    wide: bool,
+    height: f32,
+) -> Element<'a, Message> {
     // Less at the sides when narrow, or the focus ring touches the longest labels.
     let sides = if wide { PADDING } else { 4.0 };
     let item_height = if height < items_height(ITEM_HEIGHT) {
@@ -87,7 +95,7 @@ pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Elem
         .push(item(
             "Account",
             account_button(),
-            avatar(user, 32.0, true),
+            avatar(user, 32.0, Whose::User(picture)),
             home.panel == Some(Panel::Account),
             Message::OpenAccount,
         ));

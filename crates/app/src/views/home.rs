@@ -2,6 +2,7 @@
 //! column when there is room for one.
 
 use cosmic::iced::Length;
+use cosmic::iced::core::image::Handle;
 use cosmic::prelude::*;
 use cosmic::widget;
 
@@ -18,7 +19,7 @@ use crate::followers::{Followers, Status};
 use crate::follows::{Follows, Nobody};
 use crate::notes::Notes;
 use crate::people::People;
-use crate::widgets::{Person, card, panel, toolbar, toolbar_width};
+use crate::widgets::{Person, Whose, card, panel, toolbar, toolbar_width};
 
 /// The narrowest content with a right column: a 900px window, less the 16px libcosmic
 /// takes for its borders and padding.
@@ -86,6 +87,8 @@ pub struct Home {
 #[derive(Clone, Copy)]
 pub struct Known<'a> {
     pub people: &'a People,
+    /// The user's own.
+    pub picture: Option<&'a Handle>,
     pub notes: &'a Notes,
     pub feed: &'a Feed,
     pub follows: &'a Follows,
@@ -105,6 +108,7 @@ pub fn home<'a>(
 ) -> Element<'a, Message> {
     let Known {
         people,
+        picture,
         notes,
         follows,
         followers,
@@ -142,6 +146,7 @@ pub fn home<'a>(
             listing: &follows.listing,
             people,
             user,
+            picture,
         };
         let followed_by = List {
             view: View::Followers,
@@ -197,7 +202,7 @@ pub fn home<'a>(
         widget::Row::new()
             .spacing(GAP)
             .height(height)
-            .push(toolbar(home, user, wide, height))
+            .push(toolbar(home, user, picture, wide, height))
             .push(widget::container(main).width(Length::FillPortion(MAIN)))
             .push_maybe(right.map(|r| widget::container(r).width(Length::FillPortion(RIGHT))))
             .into()
@@ -234,7 +239,11 @@ fn open_panel<'a>(
     let person = |key| Person {
         key,
         profile: known.people.profile(key),
-        own: key == user,
+        whose: if key == user {
+            Whose::User(known.picture)
+        } else {
+            Whose::SomeoneElse
+        },
     };
     let (title, content) = match panel {
         Panel::Account => (

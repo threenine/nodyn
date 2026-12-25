@@ -1,26 +1,46 @@
-//! A pattern of dots that stands for a person. Nothing is downloaded to draw it.
+//! What stands for a person: a pattern of dots, or the user's own picture. Nothing is downloaded to
+//! draw either.
 
+use cosmic::iced::core::image::{Handle, Image, Renderer as _};
 use cosmic::iced::core::layout::{self, Layout};
 use cosmic::iced::core::renderer::{self, Quad, Renderer as _};
 use cosmic::iced::core::widget::Tree;
 use cosmic::iced::core::{Border, Widget};
 use cosmic::iced::{Length, Point, Rectangle, Size, mouse};
 use cosmic::prelude::*;
+use nodyn_core::picture::Picture;
 use nodyn_core::profile::{Avatar, DotSize, PersonKey};
 
 use crate::theme::avatar_colours;
 
 /// These are all parts of the avatar's width.
-const CORNER: f32 = 0.25;
+const CORNER: f32 = Picture::CORNER;
 const FIRST_DOT: f32 = 0.24;
 const DOT_SPACING: f32 = 0.26;
 
-/// Someone's avatar, `size` pixels wide. The user's `own` has its own colours.
-pub fn avatar<'a, Message: 'a>(person: PersonKey, size: f32, own: bool) -> Element<'a, Message> {
+/// Whose avatar it is. Only the user's own can have a picture.
+#[derive(Debug, Clone, Copy)]
+pub enum Whose<'a> {
+    /// The signed-in user's, with their picture if there is one. Its corners are round already.
+    User(Option<&'a Handle>),
+    SomeoneElse,
+}
+
+/// Someone's avatar, `size` pixels wide. The user's own has its own colours.
+pub fn avatar<'a, Message: 'a>(
+    person: PersonKey,
+    size: f32,
+    whose: Whose<'_>,
+) -> Element<'a, Message> {
+    let (own, picture) = match whose {
+        Whose::User(picture) => (true, picture.cloned()),
+        Whose::SomeoneElse => (false, None),
+    };
     Element::new(Dots {
         avatar: person.avatar(),
         size,
         own,
+        picture,
     })
 }
 
@@ -28,6 +48,7 @@ struct Dots {
     avatar: Avatar,
     size: f32,
     own: bool,
+    picture: Option<Handle>,
 }
 
 fn radius(dot: DotSize) -> f32 {
@@ -65,6 +86,13 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Dots {
     ) {
         let bounds = layout.bounds();
         if !bounds.intersects(viewport) {
+            return;
+        }
+        // Until the picture can be drawn, the dots show rather than nothing.
+        if let Some(picture) = &self.picture
+            && renderer.measure_image(picture).is_some()
+        {
+            renderer.draw_image(Image::new(picture), bounds, bounds);
             return;
         }
         let colours = avatar_colours(theme, self.own);

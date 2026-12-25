@@ -9,7 +9,7 @@ use cosmic::prelude::*;
 use cosmic::widget::{self, Id, button};
 use nodyn_core::profile::{PersonKey, Profile};
 
-use super::avatar;
+use super::{Whose, avatar};
 use crate::app::Message;
 use crate::theme::{self, colours};
 
@@ -19,8 +19,7 @@ pub struct Person<'a> {
     pub key: PersonKey,
     /// `None` until it is found.
     pub profile: Option<&'a Profile>,
-    /// Whether this is the signed-in user.
-    pub own: bool,
+    pub whose: Whose<'a>,
 }
 
 impl Person<'_> {
@@ -52,7 +51,7 @@ pub fn person_row<'a>(
     let content = widget::Row::new()
         .spacing(12)
         .align_y(Alignment::Center)
-        .push(avatar(person.key, 36.0, person.own))
+        .push(avatar(person.key, 36.0, person.whose))
         .push(text)
         .push_maybe(label.map(|label| widget::text::caption(label).class(theme::SECONDARY_TEXT)));
     button::custom(content)
@@ -74,7 +73,7 @@ pub fn author<'a>(
     let content = widget::Row::new()
         .spacing(12)
         .align_y(Alignment::Center)
-        .push(avatar(person.key, 36.0, person.own))
+        .push(avatar(person.key, 36.0, person.whose))
         .push(one_line(widget::text::heading(person.name())))
         .push(widget::text::body(about).class(theme::SECONDARY_TEXT));
     button::custom(content)
@@ -100,7 +99,7 @@ pub fn profile_header(person: Person<'_>, copied: bool) -> Element<'_, Message> 
     let top = widget::Row::new()
         .spacing(16)
         .align_y(Alignment::Center)
-        .push(avatar(person.key, 72.0, person.own))
+        .push(avatar(person.key, 72.0, person.whose))
         .push(names);
     let about = person.profile.and_then(Profile::about);
     widget::Column::new()

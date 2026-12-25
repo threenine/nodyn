@@ -20,6 +20,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 mod followers;
+mod picture;
 mod reconnect;
 
 use super::client::{Timeouts, read};
@@ -207,7 +208,12 @@ async fn start_with(
 ) -> (Updates, Reader) {
     let settings =
         ReaderSettings::new(&keys.public_key().to_hex(), sign_in_relays.iter().copied()).unwrap();
-    let mut updates: Updates = Box::pin(read(settings, accounts.clone(), TIMEOUTS));
+    let mut updates: Updates = Box::pin(read(
+        settings,
+        accounts.clone(),
+        TIMEOUTS,
+        Network::default(),
+    ));
     let Update::Started(reader) = next(&mut updates).await else {
         panic!("the first update must be the handle");
     };
