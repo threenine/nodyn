@@ -44,10 +44,16 @@ pub struct Screen {
 impl Screen {
     pub fn new(size: Size) -> Self {
         let Settings {
+            fonts,
             default_font,
             default_text_size,
             ..
         } = settings();
+        // Without them, text is as wide as in whatever font the computer has instead.
+        let system = iced_test::renderer::graphics::text::font_system();
+        for font in fonts {
+            system.write().unwrap().load_font(font);
+        }
         let renderer = block_on(<cosmic::Renderer as Headless>::new(
             default_font,
             default_text_size,
