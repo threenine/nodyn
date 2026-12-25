@@ -51,21 +51,29 @@ fn no_follows() -> &'static Follows {
     Box::leak(Box::default())
 }
 
+/// Nothing but this has been found.
+fn known(people: &People) -> Known<'_> {
+    Known {
+        people,
+        notes: no_notes(),
+        follows: no_follows(),
+        followers: no_followers(),
+    }
+}
+
+/// Nobody has been found to follow the user.
+fn no_followers() -> &'static Followers {
+    Box::leak(Box::default())
+}
+
+const NO_FOLLOWERS: &str = "Looking for people who follow you…";
 const NO_FOLLOWS: &str = "Looking for your follow list…";
 
 fn ui(size: Size, state: Home, error: Option<&'static str>) -> Ui<'static> {
     Simulator::with_size(
         settings(),
         size,
-        home(
-            state,
-            user(),
-            &Link::Refused,
-            nobody(),
-            no_notes(),
-            no_follows(),
-            error,
-        ),
+        home(state, user(), &Link::Refused, known(nobody()), error),
     )
 }
 
@@ -184,26 +192,18 @@ async fn profiles_fit_the_smallest_window() {
     let size = Size::new(SMALLEST.width, 900.0);
     for (what, profile) in awkward() {
         let long_note = "W".repeat(200);
-        let known = with_open(person, &profile, Some((1, &long_note))).await;
+        let found = with_open(person, &profile, Some((1, &long_note))).await;
         for panel in [Panel::Profile(person), Panel::Account] {
             // The user's own profile is the awkward one in the Account panel.
             let state = Home {
                 panel: Some(panel),
                 ..Home::default()
             };
-            let view = home(
-                state,
-                person,
-                &Link::Offline,
-                &known,
-                no_notes(),
-                no_follows(),
-                None,
-            );
+            let view = home(state, person, &Link::Offline, known(&found), None);
             let mut ui: Ui<'_> = Simulator::with_size(settings(), size, view);
             let shown = Person {
                 key: person,
-                profile: known.profile(person),
+                profile: found.profile(person),
                 own: true,
             };
             let name = in_window(&mut ui, size, &shown.name());
@@ -235,22 +235,14 @@ async fn a_profile_shows_who_it_is_and_their_latest_note() {
     let person = key(9);
     let profile = r#"{"name":"nerys","display_name":"Nerys Pugh","nip05":"nerys@example.org",
         "about":"Type designer.","picture":"https://example.org/nerys.png"}"#;
-    let known = with_open(person, profile, Some((1, "It is nearly a g."))).await;
+    let found = with_open(person, profile, Some((1, "It is nearly a g."))).await;
     let state = Home {
         view: View::Following,
         panel: Some(Panel::Profile(person)),
         ..Home::default()
     };
     let show = |state| {
-        let view = home(
-            state,
-            user(),
-            &Link::Offline,
-            &known,
-            no_notes(),
-            no_follows(),
-            None,
-        );
+        let view = home(state, user(), &Link::Offline, known(&found), None);
         Simulator::<Message, cosmic::Theme, cosmic::Renderer>::with_size(settings(), size, view)
     };
     let mut ui = show(state);
@@ -352,15 +344,7 @@ fn toolbar_items_work_by_click() {
 }
 
 fn keyboard_view(state: Home) -> Element<'static, Message> {
-    home(
-        state,
-        user(),
-        &Link::Offline,
-        nobody(),
-        no_notes(),
-        no_follows(),
-        None,
-    )
+    home(state, user(), &Link::Offline, known(nobody()), None)
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 
 use super::*;
+use crate::profile::PersonKey;
 
 struct Fixture {
     folder: tempfile::TempDir,
@@ -309,4 +310,72 @@ async fn time_opening_with_many_notes() {
         .kind(Kind::TextNote);
     assert_eq!(database.find(newest.limit(50)).await.len(), 50);
     println!("opened and read the newest 50 in {:?}", start.elapsed());
+}
+
+fn list_from(keys: &Keys, time: u64, follows: Option<&Keys>) -> (PersonKey, FollowList) {
+    let tags = follows.map(|keys| Tag::public_key(keys.public_key()));
+    let event = event(keys, Kind::ContactList, time, tags.into_iter().collect());
+    let user = follows.unwrap_or(keys).public_key();
+    (
+        PersonKey::from_nostr(keys.public_key()),
+        FollowList::read(&event, &user),
+    )
+}
+
+#[tokio::test]
+async fn followers_are_kept_by_their_newest_list_in_any_order() {
+    let f = Fixture::new();
+    let folder = f.folder.path();
+    let them = Keys::generate();
+    let follows = list_from(&them, 10, Some(&f.keys));
+    let left = list_from(&them, 20, None);
+    let person = follows.0;
+
+    let mut followers = Followers::open(Some(folder)).await;
+    assert_eq!(followers.add(vec![follows]).await, [(person, true)]);
+    assert_eq!(followers.add(vec![follows]).await, []);
+    assert_eq!(followers.add(vec![left]).await, [(person, false)]);
+    assert_eq!(followers.add(vec![follows]).await, []);
+    let searched = Searched {
+        at: 30,
+        full: 20,
+        limited: true,
+    };
+    followers.searched("wss://a.example".into(), searched).await;
+    drop(followers);
+
+    let mut followers = Followers::open(Some(folder)).await;
+    assert_eq!(followers.known().people[&person], left.1);
+    assert_eq!(followers.known().relays["wss://a.example"], searched);
+    assert_eq!(followers.add(vec![follows]).await, []);
+
+    // Both at once, so there is no change to report.
+    let mut followers = Followers::open(None).await;
+    for lists in [vec![follows, left], vec![left, follows]] {
+        assert_eq!(followers.add(lists).await, []);
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_followers_file_is_replaced_and_the_events_are_kept() {
+    let f = Fixture::new();
+    let own = note(&f.keys, 1);
+    let mut database = f.open().await;
+    database.save(&own).await;
+    let file = f.account().join("followers.sqlite3");
+    fs::write(&file, "not a database, but long enough to look at").unwrap();
+    let mut followers = Followers::open(database.folder()).await;
+    let list = list_from(&Keys::generate(), 10, Some(&f.keys));
+    followers.add(vec![list]).await;
+    drop(followers);
+    let followers = Followers::open(database.folder()).await;
+    assert_eq!(followers.known().people.len(), 1);
+    assert_eq!(all(&mut database).await, [own]);
+
+    // And the other way round.
+    drop((database, followers));
+    fs::write(f.file(), "not a database, but long enough to look at").unwrap();
+    let database = f.open().await;
+    let followers = Followers::open(database.folder()).await;
+    assert_eq!(followers.known().people.len(), 1);
 }

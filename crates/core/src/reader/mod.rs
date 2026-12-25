@@ -26,6 +26,7 @@ use crate::profile::PersonKey;
 use crate::store::Accounts;
 
 mod client;
+mod followers;
 mod recorder;
 mod relay_list;
 #[cfg(test)]
@@ -192,6 +193,24 @@ pub struct Request {
     pub until: Option<u64>,
 }
 
+/// Whether someone follows the user, by their newest follow list found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Follower {
+    pub person: PersonKey,
+    pub follows: bool,
+}
+
+/// How far a search for followers has got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FollowerSearch {
+    /// How many relays to look on: the user's read relays.
+    pub relays: usize,
+    /// How many of those have returned everything asked for.
+    pub checked: usize,
+    /// Whether any has more followers than Nodyn looks for.
+    pub limited: bool,
+}
+
 /// Tells the updates for one request from those for another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(u64);
@@ -203,6 +222,8 @@ enum Ask {
     Events(Request),
     /// The user's own saved events of these kinds.
     Saved(Vec<u16>),
+    /// Who follows the user.
+    Followers,
 }
 
 /// Asks for events. Clones share one set of connections.
@@ -236,6 +257,16 @@ impl Reader {
     #[must_use = "the ID is needed to recognise the results"]
     pub fn request_saved(&self, kinds: Vec<u16>) -> Option<RequestId> {
         self.ask(Ask::Saved(kinds))
+    }
+
+    /// Looks for people who follow the user. [`Update::Followers`] comes at once, with those
+    /// already known, and again as others are found. [`Update::FollowerSearch`] says how far it
+    /// has got, and [`Update::Finished`] comes last. It can take minutes, so ask once at a time.
+    ///
+    /// `None` if reading has stopped.
+    #[must_use = "the ID is needed to recognise the results"]
+    pub fn find_followers(&self) -> Option<RequestId> {
+        self.ask(Ask::Followers)
     }
 
     fn ask(&self, ask: Ask) -> Option<RequestId> {
@@ -282,6 +313,17 @@ pub enum Update {
         /// The Unix time of the oldest event it returned. Page back from this rather than
         /// from the oldest event shown: saved events can be older than ones not fetched yet.
         oldest: Option<u64>,
+    },
+    /// People who follow the user, or no longer do. The first for a request has everyone known
+    /// already, even if that is nobody. Later ones have only those who changed.
+    Followers {
+        request: RequestId,
+        people: Vec<Follower>,
+    },
+    /// How far a search for followers has got. Not sent if there are no relays to read from.
+    FollowerSearch {
+        request: RequestId,
+        search: FollowerSearch,
     },
     /// Every relay has finished with a request. If there is no relay to ask, this comes
     /// without any [`Answered`](Self::Answered).

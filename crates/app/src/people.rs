@@ -9,7 +9,7 @@ use nodyn_core::reader::{About, Event, Reader, Request, RequestId};
 
 mod listing;
 
-pub use listing::Listing;
+pub use listing::{Filter, Listing};
 
 const PROFILE: u16 = 0;
 const NOTE: u16 = 1;
@@ -32,6 +32,9 @@ pub enum Place {
     SidePanel,
     /// The full list of people.
     List,
+    /// Everyone who follows the user, in view or not, because they are in order of name. The
+    /// others come first.
+    Followers,
 }
 
 /// Profiles for the people on screen. It lasts for one sign-in.
@@ -129,7 +132,7 @@ impl People {
             .map_or(Latest::Looking, LatestNote::get)
     }
 
-    /// Asks again about everyone on screen, apart from those still being asked about.
+    /// Asks again about everyone on screen and all followers, apart from those still being asked about.
     pub fn refresh(&mut self, reader: &Reader) {
         self.asked = self
             .requests
@@ -147,13 +150,25 @@ impl People {
     /// Everyone on screen, and whoever's profile is open.
     fn everyone_on_screen(&self) -> impl Iterator<Item = PersonKey> {
         let open = self.latest.as_ref().map(|latest| latest.person);
-        self.on_screen.values().flatten().copied().chain(open)
+        let places = self.on_screen.iter();
+        places
+            .filter(|(place, _)| **place != Place::Followers)
+            .flat_map(|(_, people)| people)
+            .copied()
+            .chain(open)
+    }
+
+    /// The same, then all followers.
+    fn everyone_needed(&self) -> impl Iterator<Item = PersonKey> {
+        let followers = self.on_screen.get(&Place::Followers);
+        self.everyone_on_screen()
+            .chain(followers.into_iter().flatten().copied())
     }
 
     fn ask(&mut self, reader: Option<&Reader>) {
         let Some(reader) = reader else { return };
         let new: Vec<PersonKey> = self
-            .everyone_on_screen()
+            .everyone_needed()
             .filter(|person| !self.asked.contains(person))
             .collect();
         for person in new {

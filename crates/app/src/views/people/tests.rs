@@ -4,13 +4,15 @@ use cosmic::iced::{Rectangle, Size};
 
 use super::*;
 use crate::app::Link;
+use crate::followers::Followers;
+use crate::followers::tests::followed_by;
 use crate::follows::tests::{following, person};
 use crate::follows::{Follows, Nobody};
 use crate::notes::Notes;
 use crate::notes::tests::named;
 use crate::people::Place;
 use crate::people::tests::{event, reader};
-use crate::views::{Home, Panel, home};
+use crate::views::{Home, Known, Panel, home};
 use crate::widgets::testing::Screen;
 
 /// The smallest window, less libcosmic's header, borders and padding.
@@ -29,6 +31,7 @@ struct Window {
     people: People,
     notes: Notes,
     follows: Follows,
+    followers: Followers,
 }
 
 impl Window {
@@ -40,6 +43,7 @@ impl Window {
             people: People::default(),
             notes: Notes::new(person(0)),
             follows: following(person(0), &oldest_first),
+            followers: Followers::default(),
         }
     }
 
@@ -61,14 +65,18 @@ impl Window {
             people,
             notes,
             follows,
+            followers,
         } = self;
         home(
             *state,
             person(0),
             &Link::Offline,
-            people,
-            notes,
-            follows,
+            Known {
+                people,
+                notes,
+                follows,
+                followers,
+            },
             None,
         )
     }
@@ -254,7 +262,7 @@ fn thousands_of_people_show_only_what_is_near_and_say_what_is_seen() {
     let mut screen = Screen::new(WIDE);
     let messages = screen.events(window.view(), []);
     let seen = messages.iter().find_map(|message| match message {
-        Message::PeopleSeen(row) => Some(*row),
+        Message::PeopleSeen(View::Following, row) => Some(*row),
         _ => None,
     });
     assert!(seen.is_some_and(|row| row < 15), "{messages:?}");
@@ -306,4 +314,209 @@ async fn time_searching_thousands_of_people() {
         screen.wheel(window.view(), 200.0);
     }
     println!("each scroll step: {:?}", start.elapsed() / 500);
+}
+
+const FOLLOWERS: Home = Home {
+    view: View::Followers,
+    ..FOLLOWING
+};
+
+impl Window {
+    /// Followed by these people too. The labels are as the app sets them.
+    fn followed_by(mut self, people: &[PersonKey], relays: usize, checked: usize) -> Self {
+        self.followers = followed_by(people, relays, checked);
+        self.followers.arrange(&self.follows, &self.people);
+        self.followers.listing.mark(self.follows.people().cloned());
+        let all = self.followers.all().clone();
+        self.follows.listing.mark(Some(all));
+        self
+    }
+}
+
+#[tokio::test]
+async fn followers_say_how_many_relays_were_checked() {
+    let two = [person(1), person(2)];
+    for (home, checked, relays, texts) in [
+        (
+            Home::default(),
+            4,
+            4,
+            ["2", "Found on your 4 relays. There may be more."],
+        ),
+        (
+            Home::default(),
+            3,
+            4,
+            ["2", "Found on 3 of your 4 relays. There may be more."],
+        ),
+        (
+            Home::default(),
+            1,
+            1,
+            ["2", "Found on your relay. There may be more."],
+        ),
+        (
+            Home::default(),
+            0,
+            4,
+            ["2", "Found earlier. Your relays could not be reached."],
+        ),
+        (
+            FOLLOWERS,
+            4,
+            4,
+            ["2 found on your 4 relays", "You do not follow"],
+        ),
+        (
+            FOLLOWERS,
+            3,
+            4,
+            ["2 found on 3 of your 4 relays", "Everyone"],
+        ),
+        (FOLLOWERS, 0, 4, ["2 found earlier", "Everyone"]),
+    ] {
+        let window = Window::new(home, 0).followed_by(&two, relays, checked);
+        let mut screen = Screen::new(WIDE);
+        for text in texts {
+            assert!(window.shows(&mut screen, text), "{text}");
+        }
+    }
+    for (relays, checked, text) in [
+        (
+            4,
+            4,
+            "Nobody found on your 4 relays. You may have followers on others.",
+        ),
+        (4, 0, "Your relays could not be reached."),
+        (
+            0,
+            0,
+            "None of the relays in your relay list are for reading.",
+        ),
+    ] {
+        for home in [Home::default(), FOLLOWERS] {
+            let window = Window::new(home, 1).followed_by(&[], relays, checked);
+            assert!(window.shows(&mut Screen::new(WIDE), text), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn labels_and_filters_say_who_follows_whom() {
+    // The user follows 1 and 2, and is followed by 2 and 3.
+    let known = async |home| {
+        let window = Window::with_profiles(home, &[NERYS, IFAN]).await;
+        window.followed_by(&[person(2), person(3)], 1, 1)
+    };
+    let mut screen = Screen::new(WIDE);
+    let window = known(Home::default()).await;
+    assert!(window.shows(&mut screen, "Follows you") && window.shows(&mut screen, "You follow"));
+
+    // With someone else's profile beside the list, so that names are only in the list.
+    let beside = |home| Home {
+        selected: Some(person(9)),
+        ..home
+    };
+    let stranger = person(3).short_npub();
+    let mut window = known(beside(FOLLOWING)).await;
+    let mut screen = Screen::new(WIDE);
+    assert!(window.shows(&mut screen, "Nerys") && window.shows(&mut screen, "Ifan"));
+    window.follows.listing.show(Filter::Marked);
+    assert!(!window.shows(&mut screen, "Nerys") && window.shows(&mut screen, "Ifan"));
+    // The search is within the filter.
+    window.follows.listing.search("nerys".into());
+    assert!(window.shows(&mut screen, "Nothing matches “nerys”."));
+    window.follows.listing.show(Filter::Everyone);
+    assert!(window.shows(&mut screen, "Nerys"));
+
+    let mut window = known(beside(FOLLOWERS)).await;
+    let mut screen = Screen::new(WIDE);
+    assert!(window.shows(&mut screen, "Ifan") && window.shows(&mut screen, &stranger));
+    window.followers.listing.show(Filter::Unmarked);
+    assert!(!window.shows(&mut screen, "Ifan") && window.shows(&mut screen, &stranger));
+
+    // It is not known whom the user follows.
+    window.followers.listing.mark(None);
+    assert!(window.shows(&mut screen, "Ifan") && !window.shows(&mut screen, "Everyone"));
+
+    let mut window = Window::new(FOLLOWERS, 1).followed_by(&[person(1)], 1, 1);
+    window.followers.listing.show(Filter::Unmarked);
+    assert!(window.shows(&mut screen, "You follow everyone found so far."));
+    let mut window = Window::new(FOLLOWING, 1).followed_by(&[], 1, 1);
+    window.follows.listing.show(Filter::Marked);
+    let nobody = "Nobody you follow has been found following you.";
+    assert!(window.shows(&mut screen, nobody));
+}
+
+#[test]
+fn a_profile_says_who_follows_whom() {
+    for (number, relation) in [
+        (1, Some("You follow this person.")),
+        (2, Some("You follow each other.")),
+        (3, Some("Follows you. You do not follow them.")),
+        (4, None),
+        (0, None),
+    ] {
+        let home = Home {
+            panel: Some(Panel::Profile(person(number))),
+            ..Home::default()
+        };
+        let mut window = Window::new(home, 2).followed_by(&[person(2), person(3)], 1, 1);
+        let mut screen = Screen::new(WIDE);
+        for text in [
+            "You follow this person.",
+            "You follow each other.",
+            "Follows you. You do not follow them.",
+        ] {
+            let expected = relation == Some(text);
+            assert_eq!(window.shows(&mut screen, text), expected, "{number} {text}");
+        }
+        window.follows = Follows::new(person(0));
+        let expected = [2, 3].contains(&number);
+        assert_eq!(window.shows(&mut screen, "Follows you."), expected);
+    }
+}
+
+#[test]
+fn followers_fit_the_smallest_window() {
+    let people: Vec<_> = (1..=50).map(person).collect();
+    let window = Window::new(FOLLOWERS, 50).followed_by(&people, 4, 3);
+    let mut screen = Screen::new(SMALLEST);
+    screen.events(window.view(), []);
+    for text in [
+        "50 found on 3 of your 4 relays",
+        "Everyone",
+        "You do not follow",
+        &person(1).short_npub(),
+        "You follow",
+    ] {
+        let bounds = screen.text(window.view(), text).unwrap();
+        assert!(bounds.height < 31.0, "{text} wraps");
+        assert!(bounds.x + bounds.width <= SMALLEST.width - 12.0, "{text}");
+        assert!(bounds.is_within(&Rectangle::with_size(SMALLEST)), "{text}");
+    }
+}
+
+#[test]
+fn the_app_hears_when_the_pointer_is_over_followers() {
+    use cosmic::iced::{Point, event::Event, mouse};
+    for (home, over, elsewhere) in [
+        // Beside the notes, followers are at the bottom right.
+        (Home::default(), (1000.0, 600.0), (1000.0, 100.0)),
+        (FOLLOWERS, (400.0, 400.0), (1000.0, 400.0)),
+    ] {
+        let window = Window::new(home, 5).followed_by(&[person(1), person(2)], 1, 1);
+        let mut screen = Screen::new(WIDE);
+        for (at, expected) in [(over, true), (elsewhere, false)] {
+            let position = Point::new(at.0, at.1);
+            screen.cursor = mouse::Cursor::Available(position);
+            let moved = Event::Mouse(mouse::Event::CursorMoved { position });
+            let messages = screen.events(window.view(), [moved]);
+            let heard = messages.iter().find_map(|message| match message {
+                Message::PointAtFollowers(is) => Some(*is),
+                _ => None,
+            });
+            assert_eq!(heard, Some(expected), "{home:?}");
+        }
+    }
 }

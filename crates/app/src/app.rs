@@ -24,10 +24,11 @@ use nodyn_core::signer::{
 };
 use nodyn_core::store::Accounts;
 
+use crate::followers::Followers;
 use crate::follows::Follows;
 use crate::notes::{NoteNumber, Notes, RowKey, Tab};
-use crate::people::{Latest, People, Place};
-use crate::views::{self, Home, Panel, RelayEditor, View};
+use crate::people::{Filter, Latest, Listing, People, Place};
+use crate::views::{self, Home, Known, Panel, RelayEditor, View};
 use crate::widgets;
 
 /// Launch flags. Later this will carry `--open <id>` from the applet.
@@ -119,6 +120,7 @@ struct Reading {
     people: People,
     notes: Notes,
     follows: Follows,
+    followers: Followers,
 }
 
 impl Reading {
@@ -146,12 +148,14 @@ impl Reading {
             Update::Unavailable(reason) => {
                 self.unavailable = Some(reason);
                 self.follows.unavailable(reason);
+                self.followers.unavailable(Some(reason));
                 self.relays.clear();
             }
             Update::Relays(relays) => {
                 // The first time, the requests made at the start are still waiting for these.
                 let changed = !self.relays.is_empty();
                 self.relays = relays;
+                self.followers.unavailable(None);
                 if changed {
                     self.ask_again();
                 }
@@ -167,17 +171,29 @@ impl Reading {
                 self.follows.finished(request);
                 self.notes.finished(request, self.reader.as_ref());
                 self.name_people();
+                // A name may be the last that was awaited.
+                if self.followers.finished(request) || !self.people.is_looking() {
+                    self.arrange_followers();
+                }
             }
             Update::Saved { request, events } => {
                 self.add(request, &events);
                 self.name_people();
+                // They come one after another when Nodyn starts, before the user has looked.
+                if !events.is_empty() {
+                    self.arrange_followers();
+                }
             }
             Update::Event { request, event } => self.add(request, std::slice::from_ref(&*event)),
             Update::Deleted(events) => {
                 self.people.delete(&events);
                 self.notes.delete(&events);
-                self.follows.delete(&events);
+                if self.follows.delete(&events) {
+                    self.follows_changed();
+                }
                 self.follows.listing.changed();
+                self.followers.listing.changed();
+                self.followers.untidy();
             }
             Update::Answered {
                 request,
@@ -189,6 +205,17 @@ impl Reading {
                 self.follows.answered(request, result.is_ok());
                 self.notes.answered(request, &result, oldest);
             }
+            Update::Followers { people, .. } => {
+                let is_first = self.followers.all().is_empty();
+                self.followers.add(&people);
+                let all = self.followers.all().clone();
+                self.follows.listing.mark(Some(all));
+                self.show_people();
+                if is_first {
+                    self.arrange_followers();
+                }
+            }
+            Update::FollowerSearch { request, search } => self.followers.progress(request, search),
         }
     }
 
@@ -196,27 +223,64 @@ impl Reading {
         for event in events {
             self.people.add(request, event);
         }
+        if events.iter().any(|event| event.kind == 0) {
+            self.followers.untidy();
+        }
         self.notes.add(events);
         // A search finds people by name.
         if self.notes.is_searching() {
             self.notes.changed();
         }
+        for listing in [&mut self.follows.listing, &mut self.followers.listing] {
+            if listing.is_searching() {
+                listing.changed();
+            }
+        }
         if self.follows.add(events) {
+            self.follows_changed();
             self.show_people();
-        } else if self.follows.listing.is_searching() {
-            self.follows.listing.changed();
+        }
+    }
+
+    /// The user's follow list is another one now.
+    fn follows_changed(&mut self) {
+        self.followers.listing.mark(self.follows.people().cloned());
+        self.followers.untidy();
+    }
+
+    /// Puts followers in order if nobody would notice.
+    fn arrange_followers(&mut self) {
+        self.followers.arrange_unseen(&self.follows, &self.people);
+    }
+
+    /// The list of people that a view shows.
+    fn listing(&mut self, view: View) -> &mut Listing {
+        match view {
+            View::Followers => &mut self.followers.listing,
+            View::Notes | View::Following => &mut self.follows.listing,
         }
     }
 
     /// Asks for the profiles that the lists of people need, once each.
     fn show_people(&mut self) {
-        let (reader, listing) = (self.reader.as_ref(), &self.follows.listing);
+        let reader = self.reader.as_ref();
+        let (follows, followers) = (&self.follows.listing, &self.followers.listing);
         for (place, needed) in [
-            (Place::SidePanel, listing.needed_beside()),
-            (Place::List, listing.needed()),
+            (
+                Place::SidePanel,
+                [follows.needed_beside(), followers.needed_beside()].concat(),
+            ),
+            (Place::List, [follows.needed(), followers.needed()].concat()),
+            (Place::Followers, followers.everyone().to_vec()),
         ] {
-            self.people.show(reader, place, needed.to_vec());
+            self.people.show(reader, place, needed);
         }
+    }
+
+    /// The user has searched or filtered a list, so everyone in it moves anyway.
+    fn list_changed(&mut self) {
+        self.followers.arrange(&self.follows, &self.people);
+        self.show_people();
     }
 
     /// Asks for the profiles of everyone the notes name, once each.
@@ -233,6 +297,8 @@ impl Reading {
             self.unfinished.extend(newest.into_iter().chain(deletions));
             self.unfinished.extend(self.notes.refresh(reader));
             self.people.refresh(reader);
+            // Not one of the unfinished, because it can take minutes.
+            self.followers.ask(reader);
         }
     }
 
@@ -331,11 +397,14 @@ pub enum Message {
     /// The last row of the notes in view.
     NotesSeen(usize),
     ShowAll(NoteNumber),
-    SearchPeople(String),
-    /// The last row of the full list of people in view.
-    PeopleSeen(usize),
+    SearchPeople(View, String),
+    FilterPeople(View, Filter),
+    /// The last row of a full list of people in view.
+    PeopleSeen(View, usize),
     /// The same, for the panel beside the notes.
-    PeopleSeenBeside(usize),
+    PeopleSeenBeside(View, usize),
+    /// Whether the pointer is over a list of followers.
+    PointAtFollowers(bool),
     CopyNote(NoteNumber),
     /// Opens a link from a note in the browser.
     OpenLink(WebLink),
@@ -362,6 +431,8 @@ pub struct App {
     home: Home,
     /// What opened the panel. Focus returns there when it closes.
     opener: Option<widget::Id>,
+    /// Who was selected because they were first, and not by the user.
+    selected_first: Option<PersonKey>,
     /// The note that what opened the panel is in.
     opener_note: Option<NoteNumber>,
     /// Where events are saved.
@@ -409,6 +480,7 @@ impl cosmic::Application for App {
             reading: Reading::default(),
             home: Home::default(),
             opener: None,
+            selected_first: None,
             opener_note: None,
             accounts,
         };
@@ -469,10 +541,16 @@ impl cosmic::Application for App {
                     people,
                     notes,
                     follows,
+                    followers,
                     ..
                 } = &self.reading;
-                let error = self.error.as_deref();
-                return views::home(self.home, *user, link, people, notes, follows, error);
+                let known = Known {
+                    people,
+                    notes,
+                    follows,
+                    followers,
+                };
+                return views::home(self.home, *user, link, known, self.error.as_deref());
             }
         };
 
@@ -578,8 +656,15 @@ impl cosmic::Application for App {
                     ..Home::default()
                 };
                 // Leaving the list ends its search too, which needs everyone's profile.
-                self.reading.follows.listing.open();
-                self.reading.show_people();
+                let reading = &mut self.reading;
+                reading.follows.listing.open();
+                reading.followers.listing.open();
+                if view != View::Notes {
+                    reading.listing(view).seen(0);
+                }
+                reading.followers.is_pointed_at = false;
+                reading.followers.arrange(&reading.follows, &reading.people);
+                reading.show_people();
                 self.select_first();
             }
             Message::Refresh => self.reading.refresh(),
@@ -605,17 +690,24 @@ impl cosmic::Application for App {
                 notes.seen(row, reader.as_ref());
             }
             Message::ShowAll(note) => self.reading.notes.show_all(note),
-            Message::SearchPeople(query) => {
-                self.reading.follows.listing.search(query);
+            Message::SearchPeople(view, query) => {
+                self.reading.listing(view).search(query);
+                self.reading.list_changed();
+            }
+            Message::FilterPeople(view, filter) => {
+                self.reading.listing(view).show(filter);
+                self.reading.list_changed();
+            }
+            Message::PeopleSeen(view, row) => {
+                self.reading.listing(view).seen(row);
                 self.reading.show_people();
             }
-            Message::PeopleSeen(row) => {
-                self.reading.follows.listing.seen(row);
+            Message::PeopleSeenBeside(view, row) => {
+                self.reading.listing(view).seen_beside(row);
                 self.reading.show_people();
             }
-            Message::PeopleSeenBeside(row) => {
-                self.reading.follows.listing.seen_beside(row);
-                self.reading.show_people();
+            Message::PointAtFollowers(is_pointed_at) => {
+                self.reading.followers.is_pointed_at = is_pointed_at;
             }
             Message::CopyNote(note) => {
                 if let Some(text) = self.reading.notes.copy(note) {
@@ -631,6 +723,11 @@ impl cosmic::Application for App {
     }
 }
 
+/// Someone's row in the Followers panel.
+fn follower_row(person: PersonKey) -> widget::Id {
+    views::panel_row_id(View::Followers, person)
+}
+
 impl App {
     fn open_profile(&mut self, person: PersonKey, opener: widget::Id) {
         let Reading { reader, people, .. } = &mut self.reading;
@@ -639,6 +736,7 @@ impl App {
         if !is_open {
             people.open(reader.as_ref(), person);
         }
+        self.selected_first = None;
         if self.home.view != View::Notes {
             self.home.selected = Some(person);
         }
@@ -652,14 +750,27 @@ impl App {
             reader,
             people,
             follows,
+            followers,
             ..
         } = &mut self.reading;
-        if self.home.view == View::Following
-            && self.home.selected.is_none()
-            && let Some(first) = follows.listing.everyone().first()
-        {
-            self.home.selected = Some(*first);
-            people.open(reader.as_ref(), *first);
+        let listing = match self.home.view {
+            View::Notes => return,
+            View::Following => &follows.listing,
+            View::Followers => &followers.listing,
+        };
+        let Some(first) = listing.everyone().first().copied() else {
+            return;
+        };
+        // Followers may have been put in order since.
+        let is_stale = self.home.view == View::Followers
+            && self.home.panel.is_none()
+            && self.home.selected == self.selected_first
+            && self.home.selected != Some(first)
+            && listing.is_at_top();
+        if self.home.selected.is_none() || is_stale {
+            self.home.selected = Some(first);
+            self.selected_first = Some(first);
+            people.open(reader.as_ref(), first);
         }
     }
 
@@ -675,13 +786,20 @@ impl App {
         self.home.copied = false;
         self.opener = Some(opener);
         self.opener_note = None;
+        self.reading.followers.is_pointed_at = false;
     }
 
     /// Closes the open panel, if any, and puts keyboard focus back on what opened it.
     fn close_panel(&mut self) -> Task<cosmic::Action<Message>> {
         self.close_profile();
         self.home.copied = false;
-        let Reading { notes, follows, .. } = &self.reading;
+        self.reading.followers.is_pointed_at = false;
+        let Reading {
+            notes,
+            follows,
+            followers,
+            ..
+        } = &self.reading;
         let in_note = self.opener_note.take();
         let list = if self.home.view == View::Notes {
             views::notes_list_id()
@@ -691,10 +809,15 @@ impl App {
         // Focus can only return to a row that is in view.
         match (in_note, self.home.panel) {
             (Some(note), _) => notes.scroll.reveal(RowKey::Note(note)),
-            (None, Some(Panel::Profile(person))) if self.home.view == View::Notes => {
-                follows.listing.scroll_beside.reveal(person);
-            }
-            (None, Some(Panel::Profile(person))) => follows.listing.scroll.reveal(person),
+            (None, Some(Panel::Profile(person))) => match self.home.view {
+                View::Following => follows.listing.scroll.reveal(person),
+                View::Followers => followers.listing.scroll.reveal(person),
+                // The same person can be in both panels.
+                View::Notes if self.opener == Some(follower_row(person)) => {
+                    followers.listing.scroll_beside.reveal(person);
+                }
+                View::Notes => follows.listing.scroll_beside.reveal(person),
+            },
             _ => {}
         }
         match (self.home.panel.take(), self.opener.take()) {
@@ -1143,6 +1266,7 @@ mod tests {
             reading: Reading::default(),
             home: Home::default(),
             opener: None,
+            selected_first: None,
             opener_note: None,
             accounts: Accounts::at("unused"),
         };
@@ -1343,7 +1467,7 @@ mod tests {
         assert_eq!(app.home.selected, Some(person(2)));
         // A newer list and a search both leave it.
         follow(&mut app, 2, &[person(1), person(2), person(3)]).await;
-        let _ = app.update(Message::SearchPeople("nobody".into()));
+        let _ = app.update(Message::SearchPeople(View::Following, "nobody".into()));
         assert_eq!(app.home.selected, Some(person(2)));
 
         // Opening the list again starts afresh.
@@ -1382,6 +1506,68 @@ mod tests {
         assert!(app.reading.follows.listing.everyone().is_empty());
         follow(&mut app, 2, &[person(1)]).await;
         assert!(app.reading.follows.listing.everyone().is_empty());
+    }
+
+    async fn followed(app: &mut App, people: &[PersonKey]) {
+        let (_updates, reader) = people::tests::reader().await;
+        let follower = |person: &PersonKey| reader::Follower {
+            person: *person,
+            follows: true,
+        };
+        let update = Update::Followers {
+            request: reader.find_followers().unwrap(),
+            people: people.iter().map(follower).collect(),
+        };
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, update));
+    }
+
+    #[tokio::test]
+    async fn followers_have_a_list_of_their_own() {
+        let mut app = signed_in();
+        follow(&mut app, 1, &[person(1), person(2)]).await;
+        followed(&mut app, &[person(3), person(2)]).await;
+        // Someone the user follows comes first.
+        let everyone = |app: &App| app.reading.followers.listing.everyone().to_vec();
+        assert_eq!(everyone(&app), [person(2), person(3)]);
+        assert!(app.reading.follows.listing.is_marked(person(2)));
+        assert!(app.reading.followers.listing.is_marked(person(2)));
+
+        let _ = app.update(Message::Show(View::Followers));
+        assert_eq!(app.home.selected, Some(person(2)));
+        let _ = app.update(Message::SearchPeople(View::Followers, "x".into()));
+        let _ = app.update(Message::FilterPeople(View::Followers, Filter::Unmarked));
+        assert!(app.reading.follows.listing.query().is_empty());
+        assert_eq!(app.reading.follows.listing.filter(), Filter::Everyone);
+        let _ = app.update(Message::Show(View::Followers));
+        assert!(app.reading.followers.listing.query().is_empty());
+        assert_eq!(app.reading.followers.listing.filter(), Filter::Everyone);
+
+        // The first person stays selected until the user chooses someone.
+        let mut late = signed_in();
+        let _ = late.update(Message::Show(View::Followers));
+        followed(&mut late, &[person(3), person(2)]).await;
+        assert_eq!(late.home.selected, Some(person(2)));
+        followed(&mut late, &[person(1)]).await;
+        assert_eq!(late.home.selected, Some(person(2)));
+        late.reading.arrange_followers();
+        late.select_first();
+        assert_eq!(late.home.selected, Some(person(1)));
+        let _ = late.update(Message::OpenProfile(person(3), widget::Id::new("row")));
+        let _ = late.update(Message::ClosePanel);
+        late.select_first();
+        assert_eq!(late.home.selected, Some(person(3)));
+
+        // Nobody moves from under the pointer.
+        let _ = app.update(Message::PointAtFollowers(true));
+        followed(&mut app, &[person(1)]).await;
+        follow(&mut app, 2, &[person(1)]).await;
+        assert_eq!(everyone(&app), [2, 3, 1].map(person));
+        let _ = app.update(Message::Show(View::Notes));
+        assert_eq!(everyone(&app), [1, 2, 3].map(person));
+
+        app.reading.reset(None);
+        assert!(everyone(&app).is_empty() && app.reading.followers.all().is_empty());
     }
 
     /// With no relay to ask, every request finishes at once without an answer.

@@ -11,13 +11,15 @@ use std::time::Duration;
 use futures::{SinkExt, Stream, StreamExt};
 use nostr::prelude::{
     ClientMessage, Event as NostrEvent, EventBuilder, Filter, FinalizeEvent, Keys, Kind,
-    RelayMessage, Tag, Timestamp,
+    MatchEventOptions, RelayMessage, Tag, Timestamp,
 };
 use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
+
+mod followers;
 
 use super::client::{Timeouts, read};
 use super::*;
@@ -38,6 +40,8 @@ const TIMEOUTS: Timeouts = Timeouts {
 enum Script {
     /// Sends every one of these events, whether or not it matches, then finishes.
     Answer(Vec<NostrEvent>),
+    /// Sends the newest of these events that match, up to its own limit, as real relays do.
+    Store(Arc<Mutex<Vec<NostrEvent>>>, usize),
     /// Never answers.
     Silent,
     /// Closes the subscription with this message.
@@ -134,10 +138,11 @@ async fn talk(stream: TcpStream, script: Script, log: &Log) {
         else {
             continue;
         };
-        log.filters
-            .lock()
-            .unwrap()
-            .extend(filters.into_iter().map(std::borrow::Cow::into_owned));
+        let filters: Vec<Filter> = filters
+            .into_iter()
+            .map(std::borrow::Cow::into_owned)
+            .collect();
+        log.filters.lock().unwrap().extend(filters.clone());
         let id = subscription_id.into_owned();
         let mut replies = Vec::new();
         match &script {
@@ -148,6 +153,15 @@ async fn talk(stream: TcpStream, script: Script, log: &Log) {
                 if matches!(script, Script::Answer(_)) {
                     replies.push(RelayMessage::eose(id));
                 }
+            }
+            Script::Store(events, most) => {
+                let mut events = events.lock().unwrap().clone();
+                events.retain(|e| filters[0].match_event(e, MatchEventOptions::new()));
+                events.sort_by_key(|event| std::cmp::Reverse(event.created_at));
+                events.truncate(filters[0].limit.unwrap_or(*most).min(*most));
+                let events = events.into_iter();
+                replies.extend(events.map(|event| RelayMessage::event(id.clone(), event)));
+                replies.push(RelayMessage::eose(id));
             }
             Script::Refuse(message) => replies.push(RelayMessage::closed(id, *message)),
             Script::Silent | Script::NoHandshake => {}

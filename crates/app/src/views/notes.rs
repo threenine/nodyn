@@ -1,9 +1,9 @@
 //! The user's own notes, as a diary.
 
 use cosmic::iced::widget::container;
-use cosmic::iced::{Alignment, Background, Border, Color, Length};
+use cosmic::iced::{Alignment, Background, Length};
 use cosmic::prelude::*;
-use cosmic::widget::{self, Id, button};
+use cosmic::widget::{self, Id};
 use jiff::ZonedDateTime;
 use jiff::civil::Date;
 use nodyn_core::notes::{Link, Part};
@@ -13,7 +13,7 @@ use crate::app::Message;
 use crate::notes::{Answers, Note, Notes, Row, Tab, name_of, picture_text};
 use crate::people::People;
 use crate::theme::{self, colours};
-use crate::widgets::{LongList, NoteText, one_line, quiet_button};
+use crate::widgets::{LongList, NoteText, filled, one_line, quiet_button, tabs};
 
 const PADDING: u16 = 24;
 /// The narrowest main area with the tabs and search on one line.
@@ -103,13 +103,13 @@ fn nothing(notes: &Notes) -> String {
 
 /// The heading, tabs and search, which stay put while the notes scroll.
 fn header(notes: &Notes, width: f32) -> Element<'_, Message> {
-    let tabs = widget::Row::new()
-        .spacing(2)
-        .push(tab(Tab::Notes, notes.tab))
-        .push(tab(Tab::Replies, notes.tab));
-    let tabs = widget::container(tabs)
-        .padding(2)
-        .class(filled(|theme| theme.cosmic().background(false).base.into()));
+    let tabs = tabs(
+        [Tab::Notes, Tab::Replies].map(|tab| {
+            let id = Id::new(format!("notes-tab-{}", tab.name()));
+            (tab.name(), id, tab == notes.tab, Message::ShowTab(tab))
+        }),
+        false,
+    );
     let prompt = match notes.tab {
         // The longer ones are cut off in the narrowest windows.
         _ if width < ONE_LINE => "Search",
@@ -141,52 +141,6 @@ fn header(notes: &Notes, width: f32) -> Element<'_, Message> {
         .push(widget::text::title3(View::Notes.heading()))
         .push(controls)
         .into()
-}
-
-fn tab<'a>(tab: Tab, open: Tab) -> Element<'a, Message> {
-    let is_open = tab == open;
-    let mut text = widget::text::body(tab.name());
-    if is_open {
-        text = text.font(cosmic::font::semibold());
-    }
-    let style = move |filled: bool| {
-        move |focused: bool, theme: &cosmic::Theme| {
-            let colours = colours(theme);
-            let mut style = button::Style::new();
-            style.border_radius = 8.0.into();
-            style.background = filled.then_some(Background::Color(colours.selected_background));
-            style.text_color = (!is_open).then_some(colours.secondary_text);
-            if focused {
-                style.border_width = 2.0;
-                style.border_color = colours.selected_text;
-            }
-            style
-        }
-    };
-    button::custom(widget::container(text).center_y(Length::Fill))
-        .id(Id::new(format!("notes-tab-{}", tab.name())))
-        .padding([0, 14])
-        .height(36)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(style(is_open)),
-            disabled: Box::new(move |theme| style(is_open)(false, theme)),
-            hovered: Box::new(style(true)),
-            pressed: Box::new(style(true)),
-        })
-        .on_press(Message::ShowTab(tab))
-        .into()
-}
-
-/// A rounded area in one colour.
-fn filled<'a>(colour: fn(&cosmic::Theme) -> Color) -> cosmic::theme::Container<'a> {
-    cosmic::theme::Container::custom(move |theme| container::Style {
-        background: Some(Background::Color(colour(theme))),
-        border: Border {
-            radius: 10.0.into(),
-            ..Border::default()
-        },
-        ..container::Style::default()
-    })
 }
 
 /// A thin line across, or the space for one, so that a row stays the same height when another
