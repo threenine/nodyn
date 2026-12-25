@@ -44,9 +44,18 @@ architecture or branch work.
   shown, and the address opened is the one shown.
 - The user's follow list goes through `nodyn_core::follows`. The relay addresses in it are never
   contacted.
+- Followers are found by `Reader::find_followers` (`reader/followers.rs`). Each follow list is tens
+  of kilobytes, so it is reduced to its author, date, ID and whether the user is in it as soon as
+  it arrives. Never pass on, save or show the rest of someone else's follow list. A relay is
+  searched in full at most every 7 days and up to 5,000 lists; other searches ask only for changes.
+- A list of followers is never known to be complete. Always say how many relays were checked, and
+  never say that someone does not follow the user.
+- `Followers::listing` keeps its order while the user may be looking at it. Only
+  `Followers::arrange` sorts it.
 - Profiles are asked for through `People::show`, one set of people for each `Place`, and at most
   four requests at a time, because relays limit them. Lists of people ask only for those near the
-  view. A search asks for everyone in the list.
+  view, then for every follower, because they are in order of name. A search or filter asks for
+  everyone in the list.
 - Never load a link or picture to show a note. `app.rs` opens one with `xdg-open` when the user
   presses it, and checks for `http` or `https` again there.
 - Long lists use `widgets::long_list`, which draws only the rows near the view. Keep its `Scroll`
@@ -55,6 +64,7 @@ architecture or branch work.
 - `nodyn_core::store` keeps the user's events in
   `~/.local/share/io.threenine.Nodyn/accounts/<public key>/events.sqlite3`. Only the reader's
   recorder task opens it, and only `Accounts::remove_all_except` deletes it, after it is closed.
+  `followers.sqlite3` beside it, with the same rules, says who follows the user.
   It holds the user's own kinds 0, 1, 3, 5 and 10002 and other people's kind 0, and never a
   secret. Add a kind in `Database::keeps` only when a view needs it.
 - Nodyn applies deletions (NIP-09) itself, in `store/database.rs`. Leave `nostr-sqlite`'s own

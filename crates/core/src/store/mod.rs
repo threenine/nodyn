@@ -4,7 +4,9 @@
 //! [`Accounts`]. The reader does all the saving and reading, through `Database`. The app only
 //! says where the folders are and when to delete them.
 //!
-//! Only events are stored: never a bunker link, a client key or any other secret.
+//! A second database there says who follows the user, but not what else is in their lists.
+//!
+//! Only public information is stored: never a bunker link, a client key or any other secret.
 //!
 //! `nostr-sqlite` stays behind the types here, because its API changes between versions.
 
@@ -19,10 +21,12 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::timeout;
 
 mod database;
+mod followers;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use database::{Database, Saved};
+pub(crate) use followers::{FollowList, Followers, Known, Searched};
 
 /// How long to wait for the reader to close its database before giving up on deleting it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,6 +122,20 @@ impl Hash for Accounts {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.folder.hash(state);
     }
+}
+
+/// Deletes an `SQLite` file, and those it keeps beside it. Close it first: deleting an open one
+/// can damage its replacement.
+fn remove_database(file: &Path) -> io::Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = file.as_os_str().to_owned();
+        path.push(suffix);
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Deletes account folders, leaving anything Nodyn did not create. Carries on after a

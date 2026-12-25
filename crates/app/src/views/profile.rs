@@ -10,9 +10,16 @@ use crate::people::Latest;
 use crate::theme;
 use crate::widgets::{Person, long_text, profile_header};
 
-/// Who they are, then their latest note.
-pub fn profile<'a>(person: Person<'a>, copied: bool, latest: Latest<'a>) -> Element<'a, Message> {
-    let message = |text| widget::text::body(text).class(theme::SECONDARY_TEXT).into();
+/// Who they are, then their latest note. `relation` says who follows whom, if that is known.
+pub fn profile<'a>(
+    person: Person<'a>,
+    copied: bool,
+    relation: Option<&'a str>,
+    latest: Latest<'a>,
+) -> Element<'a, Message> {
+    let message = |text: &'a str| -> Element<'a, Message> {
+        widget::text::body(text).class(theme::SECONDARY_TEXT).into()
+    };
     let note: Element<'a, Message> = match latest {
         Latest::Looking => message("Looking for their latest note…"),
         Latest::None => message("No notes found on your relays."),
@@ -29,6 +36,7 @@ pub fn profile<'a>(person: Person<'a>, copied: bool, latest: Latest<'a>) -> Elem
     widget::Column::new()
         .spacing(20)
         .push(profile_header(person, copied))
+        .push_maybe(relation.map(message))
         .push(widget::divider::horizontal::default())
         .push(
             widget::Column::new()
@@ -37,6 +45,18 @@ pub fn profile<'a>(person: Person<'a>, copied: bool, latest: Latest<'a>) -> Elem
                 .push(note),
         )
         .into()
+}
+
+/// Who follows whom: whether the user follows someone, if that is known, and whether that person
+/// has been found to follow the user. Not finding it does not mean that they do not.
+pub fn relation(followed: Option<bool>, follows: bool) -> Option<&'static str> {
+    match (followed, follows) {
+        (Some(true), true) => Some("You follow each other."),
+        (Some(true), false) => Some("You follow this person."),
+        (Some(false), true) => Some("Follows you. You do not follow them."),
+        (None, true) => Some("Follows you."),
+        (_, false) => None,
+    }
 }
 
 /// A Unix time in words, in the time zone of `now`. Empty if it is outside the calendar.

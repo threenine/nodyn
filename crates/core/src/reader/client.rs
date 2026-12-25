@@ -17,9 +17,11 @@ use nostr_sdk::error::Error;
 use nostr_sdk::policy::{AdmitPolicy, AdmitStatus};
 use nostr_sdk::relay::{Relay, RelayCapabilities, RelayNotification, RelayStatus};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::followers::{Lists, Place, Search};
 use super::recorder::{Record, Recorder};
 use super::relay_list::Choice;
 use super::{
@@ -27,7 +29,7 @@ use super::{
     RelayState, Request, RequestId, Unavailable, Update, relay_list,
 };
 use crate::profile::PersonKey;
-use crate::store::Accounts;
+use crate::store::{Accounts, FollowList};
 
 /// The most relay lists to accept from one relay. It should only have one.
 const MAX_LISTS: usize = 10;
@@ -109,11 +111,16 @@ async fn run(
                 Ask::Events(request) => {
                     let filter = filter(user, &request);
                     recorder.begin(id, filter.clone());
-                    source.ask(id, Asked::from(&request.about), filter, &recorder);
+                    let asked = Asked::from(&request.about);
+                    source.ask(id, Work::Events(asked, filter), &recorder);
                 }
                 Ask::Saved(kinds) => {
                     recorder.begin(id, saved_filter(user, &kinds));
                     recorder.record(Record::Asked { id, relays: 0 });
+                }
+                Ask::Followers => {
+                    recorder.begin_followers(id);
+                    source.ask(id, Work::Followers(user), &recorder);
                 }
             },
             found = &mut lookup, if looking => {
@@ -141,8 +148,8 @@ async fn run(
                         Source::Unavailable
                     }
                 };
-                for (id, asked, filter) in waiting {
-                    source.ask(id, asked, filter, &recorder);
+                for (id, work) in waiting {
+                    source.ask(id, work, &recorder);
                 }
             }
             // The app dropped its last `Reader`. Keep reporting relay state until it stops us.
@@ -183,20 +190,30 @@ impl From<&About> for Asked {
     }
 }
 
+/// What to ask relays for.
+enum Work {
+    Events(Asked, Filter),
+    /// Who follows this user.
+    Followers(PublicKey),
+}
+
 /// Where requests go.
 enum Source {
     /// The relay list has not been found yet. Holds the requests waiting for it.
-    Unknown(Vec<(RequestId, Asked, Filter)>),
+    Unknown(Vec<(RequestId, Work)>),
     Relays(Serving),
     /// Only what is saved can be read.
     Unavailable,
 }
 
 impl Source {
-    fn ask(&mut self, id: RequestId, asked: Asked, filter: Filter, recorder: &Recorder) {
+    fn ask(&mut self, id: RequestId, work: Work, recorder: &Recorder) {
         match self {
-            Self::Unknown(waiting) => waiting.push((id, asked, filter)),
-            Self::Relays(serving) => serving.ask(id, asked, &filter, recorder),
+            Self::Unknown(waiting) => waiting.push((id, work)),
+            Self::Relays(serving) => match work {
+                Work::Events(asked, filter) => serving.ask(id, asked, &filter, recorder),
+                Work::Followers(user) => serving.find_followers(id, user, recorder),
+            },
             Self::Unavailable => recorder.record(Record::Asked { id, relays: 0 }),
         }
     }
@@ -210,7 +227,7 @@ impl Source {
     }
 
     /// Disconnects, and returns the requests that no relay has been asked yet.
-    async fn stop(&mut self) -> Vec<(RequestId, Asked, Filter)> {
+    async fn stop(&mut self) -> Vec<(RequestId, Work)> {
         match std::mem::replace(self, Self::Unavailable) {
             Self::Unknown(waiting) => waiting,
             Self::Relays(mut serving) => {
@@ -275,7 +292,7 @@ async fn find_list(
 struct Serving {
     /// Each relay's role, and the way to give it a job.
     relays: Vec<(RelayRole, UnboundedSender<Job>)>,
-    /// One task per relay, so none can hold up another.
+    /// One task per relay, so none can hold up another, and one per search for followers.
     tasks: JoinSet<()>,
     connections: Connections,
 }
@@ -339,8 +356,27 @@ impl Serving {
             let _ = jobs.send(Job {
                 id,
                 filter: filter.clone(),
+                lists: None,
             });
         }
+    }
+
+    fn find_followers(&mut self, id: RequestId, user: PublicKey, recorder: &Recorder) {
+        // Finishes early if these relays are no longer read from.
+        recorder.record(Record::Asked { id, relays: 1 });
+        let relays = self.relays.iter().zip(&self.connections.relays);
+        let places = relays.map(|((role, jobs), relay)| Place {
+            address: RelayAddress(relay.url().clone()),
+            role: *role,
+            jobs: jobs.clone(),
+        });
+        let search = Search {
+            id,
+            user,
+            places: places.collect(),
+            records: recorder.records.clone(),
+        };
+        self.tasks.spawn(search.run());
     }
 }
 
@@ -371,9 +407,16 @@ fn saved_filter(user: PublicKey, kinds: &[u16]) -> Filter {
 }
 
 /// A request for one relay to answer.
-struct Job {
+pub(super) struct Job {
     id: RequestId,
     filter: Filter,
+    /// Set in a search for followers. Then only what matters is kept, and is sent there.
+    lists: Option<ForLists>,
+}
+
+struct ForLists {
+    user: PublicKey,
+    reply: oneshot::Sender<(Lists, Result<u64, RelayFailure>)>,
 }
 
 /// A relay's whole answer to a [`Job`].
@@ -382,9 +425,25 @@ struct Answer {
     result: Result<u64, RelayFailure>,
     /// When the oldest event it returned was made.
     oldest: Option<u64>,
+    /// Whether this was one step of a search, which has already been given the result.
+    is_step: bool,
 }
 
 impl Job {
+    /// Fetches follow lists for a search for followers of `user`.
+    pub fn lists(
+        id: RequestId,
+        filter: Filter,
+        user: PublicKey,
+        reply: oneshot::Sender<(Lists, Result<u64, RelayFailure>)>,
+    ) -> Self {
+        Self {
+            id,
+            filter,
+            lists: Some(ForLists { user, reply }),
+        }
+    }
+
     /// Runs this job on one relay, passing on each event it returns.
     async fn run(
         self,
@@ -392,7 +451,22 @@ impl Job {
         answer_timeout: Duration,
         records: &UnboundedSender<Record>,
     ) -> Answer {
-        let Self { id, filter } = self;
+        let Self { id, filter, lists } = self;
+        if let Some(ForLists { user, reply }) = lists {
+            let mut lists = Vec::new();
+            let result = fetch(relay, filter, answer_timeout, |event| {
+                let person = PersonKey::from_nostr(event.pubkey);
+                lists.push((person, FollowList::read(&event, &user)));
+            })
+            .await;
+            let _ = reply.send((lists, result.clone()));
+            return Answer {
+                id,
+                result,
+                oldest: None,
+                is_step: true,
+            };
+        }
         let mut oldest: Option<u64> = None;
         let result = fetch(relay, filter, answer_timeout, |event| {
             let made = event.created_at.as_secs();
@@ -403,7 +477,12 @@ impl Job {
             });
         })
         .await;
-        Answer { id, result, oldest }
+        Answer {
+            id,
+            result,
+            oldest,
+            is_step: false,
+        }
     }
 }
 
@@ -431,13 +510,17 @@ async fn serve_relay(
                     }
                 }
             }
-            Some(Answer { id, result, oldest }) = running.next() => {
+            Some(Answer { id, result, oldest, is_step }) = running.next() => {
                 match &result {
                     Ok(count) => {
                         state.results += count;
                         state.failure = None;
                     }
                     Err(failure) => state.failure = Some(failure.clone()),
+                }
+                if is_step {
+                    let _ = records.send(Record::Relay(state.clone()));
+                    continue;
                 }
                 let _ = records.send(Record::Answered {
                     id,

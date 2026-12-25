@@ -82,6 +82,10 @@ impl<K> Scroll<K> {
         position.reveal = None;
     }
 
+    pub fn is_at_top(&self) -> bool {
+        self.0.borrow().anchor.is_none()
+    }
+
     /// Scrolls to a row the next time the list is laid out, unless it is in view.
     pub fn reveal(&self, key: K) {
         self.0.borrow_mut().reveal = Some(key);

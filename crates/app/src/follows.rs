@@ -1,5 +1,7 @@
 //! Who the user follows.
 
+use std::collections::HashSet;
+
 use nodyn_core::follows;
 use nodyn_core::profile::PersonKey;
 use nodyn_core::reader::{Event, RequestId, Unavailable};
@@ -13,6 +15,8 @@ const FOLLOW_LIST: u16 = 3;
 pub struct Follows {
     user: Option<PersonKey>,
     newest: Option<Newest>,
+    /// The same people as in the list.
+    people: HashSet<PersonKey>,
     looking: Looking,
     pub listing: Listing,
 }
@@ -86,22 +90,36 @@ impl Follows {
                     event: event.id.clone(),
                     created_at: event.created_at,
                 });
-                self.listing.set(follows::read(event));
+                let people = follows::read(event);
+                self.people = people.iter().copied().collect();
+                self.listing.set(people);
                 changed = true;
             }
         }
         changed
     }
 
-    /// Stops showing the list if the user has deleted it.
-    pub fn delete(&mut self, events: &[String]) {
-        if self
+    /// Stops showing the list if the user has deleted it. True if so.
+    pub fn delete(&mut self, events: &[String]) -> bool {
+        let is_deleted = self
             .newest
             .take_if(|newest| events.contains(&newest.event))
-            .is_some()
-        {
+            .is_some();
+        if is_deleted {
+            self.people.clear();
             self.listing.set(Vec::new());
         }
+        is_deleted
+    }
+
+    /// Everyone the user follows. `None` until their list is found.
+    pub fn people(&self) -> Option<&HashSet<PersonKey>> {
+        self.newest.as_ref().map(|_| &self.people)
+    }
+
+    /// Whether the user follows someone. `None` if that is not known.
+    pub fn includes(&self, person: PersonKey) -> Option<bool> {
+        self.people().map(|people| people.contains(&person))
     }
 
     /// One relay has answered a request, or failed to.

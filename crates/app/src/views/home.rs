@@ -7,12 +7,13 @@ use cosmic::widget;
 
 use nodyn_core::profile::PersonKey;
 
-use super::{List, account, notes, people, people_panel, profile};
+use super::people::Summary;
+use super::{List, account, notes, people, people_panel, profile, relation};
 use crate::app::{Link, Message};
+use crate::followers::{Followers, Status};
 use crate::follows::{Follows, Nobody};
 use crate::notes::Notes;
 use crate::people::People;
-use crate::theme;
 use crate::widgets::{Person, card, panel, toolbar, toolbar_width};
 
 /// The narrowest content with a right column: a 900px window, less the 16px libcosmic
@@ -70,17 +71,30 @@ pub struct Home {
     pub copied: bool,
 }
 
+/// What there is to show.
+#[derive(Clone, Copy)]
+pub struct Known<'a> {
+    pub people: &'a People,
+    pub notes: &'a Notes,
+    pub follows: &'a Follows,
+    pub followers: &'a Followers,
+}
+
 /// The whole window below the header. `error` shows above the main area, or above the panel
 /// covering it.
 pub fn home<'a>(
     home: Home,
     user: PersonKey,
     link: &'a Link,
-    people: &'a People,
-    notes: &'a Notes,
-    follows: &'a Follows,
+    known: Known<'a>,
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
+    let Known {
+        people,
+        notes,
+        follows,
+        followers,
+    } = known;
     // Measures the space rather than using libcosmic's window width, which is not adjusted
     // for `COSMIC_SCALE`.
     widget::responsive(move |size| {
@@ -93,15 +107,18 @@ pub fn home<'a>(
             Some(panel) if selected.is_none() => Some((panel, true)),
             _ => selected.map(|person| (Panel::Profile(person), false)),
         };
-        let open = shown.map(|(panel, can_close)| {
-            open_panel(panel, can_close, home.copied, user, link, people)
-        });
+        let open = shown
+            .map(|(panel, can_close)| open_panel(panel, can_close, home.copied, user, link, known));
         let following = List {
             view: View::Following,
             listing: &follows.listing,
             people,
             user,
-            nobody: follows.nobody().map(nobody),
+        };
+        let followed_by = List {
+            view: View::Followers,
+            listing: &followers.listing,
+            ..following
         };
 
         let main_width = if wide {
@@ -113,18 +130,32 @@ pub fn home<'a>(
         let main_area = || match home.view {
             View::Notes => card(self::notes(notes, people, main_width)),
             View::Following => {
-                let count = match follows.listing.everyone().len() {
-                    1 => "1 person in your follow list".to_owned(),
-                    count => format!("{count} people in your follow list"),
-                };
-                card(self::people(following, count, selected, main_width))
+                let summary = about_following(follows);
+                card(self::people(following, summary, selected, main_width))
             }
-            View::Followers => followers(),
+            View::Followers => {
+                let summary = about_followers(followers);
+                watched(card(self::people(
+                    followed_by,
+                    summary,
+                    selected,
+                    main_width,
+                )))
+            }
         };
         let (main, right) = match open {
             Some(panel) if wide => (main_area(), Some(panel)),
             Some(panel) => (panel, None),
-            None => (main_area(), wide.then(|| lists(following))),
+            None => {
+                let right = wide.then(|| {
+                    let following = people_panel(following, about_following(follows));
+                    lists(
+                        following,
+                        people_panel(followed_by, about_followers(followers)),
+                    )
+                });
+                (main_area(), right)
+            }
         };
         let main = widget::Column::new()
             .spacing(GAP)
@@ -148,16 +179,23 @@ fn open_panel<'a>(
     copied: bool,
     user: PersonKey,
     link: &'a Link,
-    people: &'a People,
+    known: Known<'a>,
 ) -> Element<'a, Message> {
     let person = |key| Person {
         key,
-        profile: people.profile(key),
+        profile: known.people.profile(key),
         own: key == user,
     };
     let (title, content) = match panel {
         Panel::Account => ("Account", account(person(user), copied, link)),
-        Panel::Profile(key) => ("Profile", profile(person(key), copied, people.latest())),
+        Panel::Profile(key) => {
+            let follows = known.followers.all().contains(&key);
+            let relation = (key != user)
+                .then(|| relation(known.follows.includes(key), follows))
+                .flatten();
+            let latest = known.people.latest();
+            ("Profile", profile(person(key), copied, relation, latest))
+        }
     };
     self::panel(title, can_close.then_some(Message::ClosePanel), content)
 }
@@ -172,31 +210,86 @@ fn nobody(why: Nobody) -> &'static str {
     }
 }
 
-/// Stands in for the list of followers until that is built (threenine/workspace#189).
-const NO_FOLLOWERS: &str = "Nodyn cannot show who follows you yet.";
+fn about_following(follows: &Follows) -> Summary {
+    let number = follows.listing.everyone().len();
+    Summary {
+        number,
+        count: match number {
+            1 => "1 person in your follow list".into(),
+            _ => format!("{number} people in your follow list"),
+        },
+        source: "From your follow list".into(),
+        nobody: follows.nobody().map(|why| nobody(why).into()),
+    }
+}
 
-fn followers<'a>() -> Element<'a, Message> {
-    card(
-        widget::Column::new()
-            .spacing(16)
-            .padding([20, 24, 24, 24])
-            .push(widget::text::title3(View::Followers.heading()))
-            .push(widget::text::body(NO_FOLLOWERS).class(theme::SECONDARY_TEXT)),
-    )
+/// Always says how many relays were checked, because the list is never certain to be complete.
+fn about_followers(followers: &Followers) -> Summary {
+    let number = followers.all().len();
+    let status = followers.status();
+    let on_relays = match status {
+        Status::Checked {
+            checked: 1,
+            relays: 1,
+        } => "on your relay".to_owned(),
+        Status::Checked { checked, relays } if checked == relays => {
+            format!("on your {relays} relays")
+        }
+        Status::Checked { checked, relays } => format!("on {checked} of your {relays} relays"),
+        _ => String::new(),
+    };
+    let problem = match status {
+        Status::Looking | Status::Checked { .. } => "",
+        Status::Unreachable => nobody(Nobody::Unreachable),
+        Status::NoReadRelays => "None of the relays in your relay list are for reading.",
+        Status::NoRelays => nobody(Nobody::NoRelays),
+    };
+    let found = match status {
+        Status::Looking => "found so far".to_owned(),
+        Status::Checked { .. } => format!("found {on_relays}"),
+        _ => "found earlier".to_owned(),
+    };
+    let at_least = if followers.is_limited() {
+        "At least "
+    } else {
+        ""
+    };
+    Summary {
+        number,
+        count: format!("{at_least}{number} {found}"),
+        source: match status {
+            Status::Looking => "Looking on your relays…".into(),
+            Status::Checked { .. } => format!("Found {on_relays}. There may be more."),
+            _ => format!("Found earlier. {problem}"),
+        },
+        nobody: (number == 0).then(|| match status {
+            Status::Looking => "Looking for people who follow you…".into(),
+            Status::Checked { .. } => {
+                format!("Nobody found {on_relays}. You may have followers on others.")
+            }
+            _ => problem.into(),
+        }),
+    }
+}
+
+/// Says when the pointer is over a list, so that nobody in it moves meanwhile.
+fn watched<'a>(list: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::mouse_area(list)
+        .on_enter(Message::PointAtFollowers(true))
+        .on_exit(Message::PointAtFollowers(false))
+        .into()
 }
 
 /// Following above Followers.
-fn lists(following: List<'_>) -> Element<'_, Message> {
-    let followers = widget::Column::new()
-        .spacing(4)
-        .padding([12, 20])
-        .push(widget::text::heading(View::Followers.heading()))
-        .push(widget::text::body(NO_FOLLOWERS).class(theme::SECONDARY_TEXT));
-    let following = people_panel(following, "From your follow list");
+fn lists<'a>(
+    following: Element<'a, Message>,
+    followers: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let followers = watched(card(followers));
     widget::Column::new()
         .spacing(GAP)
         .push(widget::container(card(following)).height(Length::FillPortion(28)))
-        .push(widget::container(card(followers)).height(Length::FillPortion(25)))
+        .push(widget::container(followers).height(Length::FillPortion(25)))
         .into()
 }
 

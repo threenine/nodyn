@@ -15,6 +15,7 @@ mod long_list;
 mod note_text;
 mod panel;
 mod person;
+mod tabs;
 #[cfg(test)]
 pub mod testing;
 mod toolbar;
@@ -24,6 +25,7 @@ pub use long_list::{LongList, Scroll};
 pub use note_text::NoteText;
 pub use panel::{card, panel};
 pub use person::{Person, long_text, one_line, person_row, profile_header, quiet_button};
+pub use tabs::{filled, tabs};
 pub use toolbar::{account_button, toolbar, toolbar_width};
 
 /// The outline of something that has the keyboard focus.

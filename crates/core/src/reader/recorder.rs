@@ -9,8 +9,12 @@ use nostr::prelude::{Event as NostrEvent, EventId, Filter, PublicKey};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use super::{Event, RelayFailure, RelayState, RequestId, Unavailable, Update};
-use crate::store::{Accounts, Database, Saved};
+use super::followers::Lists;
+use super::{
+    Event, Follower, FollowerSearch, RelayFailure, RelayState, RequestId, Unavailable, Update,
+};
+use crate::profile::PersonKey;
+use crate::store::{Accounts, Database, Followers, Known, Saved, Searched};
 
 /// Something for the recorder to save or pass on.
 pub(super) enum Record {
@@ -30,6 +34,19 @@ pub(super) enum Record {
         result: Result<u64, RelayFailure>,
         oldest: Option<u64>,
     },
+    /// Follow lists found while searching for followers.
+    FollowLists { id: RequestId, lists: Lists },
+    /// How far a search for followers has got.
+    FollowerSearch {
+        id: RequestId,
+        search: FollowerSearch,
+    },
+    /// A relay has been searched for followers.
+    Searched { address: String, searched: Searched },
+    /// Asks what is known about followers.
+    KnownFollowers(oneshot::Sender<Known>),
+    /// A search for followers is over.
+    FollowersDone(RequestId),
     /// A newer relay list to save.
     RelayList(Box<NostrEvent>),
     /// Reading starts on these relays. Relays asked before now will not answer.
@@ -38,11 +55,17 @@ pub(super) enum Record {
     Unavailable(Unavailable),
 }
 
+/// What to answer from the store.
+enum Begin {
+    Events(Filter),
+    Followers,
+}
+
 /// The way to the recorder. It stops when every clone of `records` is gone.
 pub(super) struct Recorder {
     /// Requests to answer from the store. Handled before any waiting records, so saving a
     /// long answer does not hold them up.
-    begins: UnboundedSender<(RequestId, Filter)>,
+    begins: UnboundedSender<(RequestId, Begin)>,
     pub records: UnboundedSender<Record>,
 }
 
@@ -61,7 +84,9 @@ impl Recorder {
         tokio::spawn(async move {
             let mut database = Database::open(&accounts, user).await;
             let _ = list_sender.send(database.relay_list().await);
+            let followers = Followers::open(database.folder()).await;
             let mut recording = Recording {
+                followers,
                 database,
                 updates,
                 requests: HashMap::new(),
@@ -74,7 +99,12 @@ impl Recorder {
     /// Answers a request from the store. Relays are asked separately.
     pub fn begin(&self, id: RequestId, filter: Filter) {
         // Sending fails only once the app has stopped reading.
-        let _ = self.begins.send((id, filter));
+        let _ = self.begins.send((id, Begin::Events(filter)));
+    }
+
+    /// Answers a search for followers with those already known.
+    pub fn begin_followers(&self, id: RequestId) {
+        let _ = self.begins.send((id, Begin::Followers));
     }
 
     pub fn record(&self, record: Record) {
@@ -92,6 +122,8 @@ struct InProgress {
 }
 
 struct Recording {
+    // Dropped before the database, whose lock lets the folder be deleted.
+    followers: Followers,
     database: Database,
     updates: UnboundedSender<Update>,
     requests: HashMap<RequestId, InProgress>,
@@ -100,7 +132,7 @@ struct Recording {
 impl Recording {
     async fn run(
         &mut self,
-        mut begins: UnboundedReceiver<(RequestId, Filter)>,
+        mut begins: UnboundedReceiver<(RequestId, Begin)>,
         mut records: UnboundedReceiver<Record>,
     ) {
         loop {
@@ -108,8 +140,8 @@ impl Recording {
                 biased;
                 // The app has stopped reading. What is still waiting can be fetched again.
                 () = self.updates.closed() => return,
-                Some((id, filter)) = begins.recv() => {
-                    self.begin(id, filter).await;
+                Some((id, begin)) = begins.recv() => {
+                    self.begin(id, begin).await;
                     continue;
                 }
                 record = records.recv() => record,
@@ -117,8 +149,8 @@ impl Recording {
             let Some(record) = record else { return };
             // A request may have begun just after the check above, and its records must
             // come after it.
-            while let Ok((id, filter)) = begins.try_recv() {
-                self.begin(id, filter).await;
+            while let Ok((id, begin)) = begins.try_recv() {
+                self.begin(id, begin).await;
             }
             self.handle(record).await;
         }
@@ -129,7 +161,18 @@ impl Recording {
         let _ = self.updates.send(update);
     }
 
-    async fn begin(&mut self, request: RequestId, filter: Filter) {
+    async fn begin(&mut self, request: RequestId, begin: Begin) {
+        let filter = match begin {
+            Begin::Events(filter) => filter,
+            Begin::Followers => {
+                self.requests.insert(request, InProgress::default());
+                let known = &self.followers.known().people;
+                let follows = known.iter().filter(|(_, list)| list.follows);
+                let people = follows.map(|(person, _)| (*person, true)).collect();
+                self.send_followers(request, people);
+                return;
+            }
+        };
         let events = self.database.find(filter).await;
         let in_progress = InProgress {
             sent: events.iter().map(|event| event.id).collect(),
@@ -139,6 +182,14 @@ impl Recording {
         self.send(Update::Saved {
             request,
             events: events.into_iter().map(Event::from_nostr).collect(),
+        });
+    }
+
+    fn send_followers(&self, request: RequestId, people: Vec<(PersonKey, bool)>) {
+        let follower = |(person, follows)| Follower { person, follows };
+        self.send(Update::Followers {
+            request,
+            people: people.into_iter().map(follower).collect(),
         });
     }
 
@@ -171,6 +222,28 @@ impl Recording {
                     oldest,
                 });
                 self.finish_if_done(id);
+            }
+            Record::FollowLists { id, lists } => {
+                let changed = self.followers.add(lists).await;
+                if !changed.is_empty() {
+                    self.send_followers(id, changed);
+                }
+            }
+            Record::FollowerSearch { id, search } => self.send(Update::FollowerSearch {
+                request: id,
+                search,
+            }),
+            Record::Searched { address, searched } => {
+                self.followers.searched(address, searched).await;
+            }
+            Record::KnownFollowers(reply) => {
+                // Fails only if the search has been stopped.
+                let _ = reply.send(self.followers.known().clone());
+            }
+            Record::FollowersDone(id) => {
+                if self.requests.remove(&id).is_some() {
+                    self.send(Update::Finished(id));
+                }
             }
             Record::RelayList(list) => {
                 self.save(&list).await;

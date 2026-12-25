@@ -7,13 +7,19 @@ use nodyn_core::profile::{PersonKey, Profile};
 
 use super::View;
 use crate::app::Message;
-use crate::people::{Listing, People};
+use crate::people::{Filter, Listing, People};
 use crate::theme;
-use crate::widgets::{LongList, Person, person_row};
+use crate::widgets::{LongList, Person, person_row, tabs};
 
 const PADDING: u16 = 24;
 /// The narrowest main area with the count beside the heading.
 const ONE_LINE: f32 = 368.0;
+/// The same for followers, whose count says more.
+const ONE_LINE_FOLLOWERS: f32 = 480.0;
+/// The narrowest main area with the filters and search on one line.
+const FILTERS_ONE_LINE: f32 = 520.0;
+/// The narrowest main area with the usual space inside the filters.
+const TIGHT: f32 = 300.0;
 /// At each side of a row. The rest of the space is inside it, where its background reaches.
 const BESIDE_ROW: u16 = 12;
 /// Above and below what a row says.
@@ -29,8 +35,18 @@ pub struct List<'a> {
     pub people: &'a People,
     /// The signed-in user, who can be in it too.
     pub user: PersonKey,
+}
+
+/// What is said about a whole list.
+pub struct Summary {
+    /// How many there are.
+    pub number: usize,
+    /// The same, in words, for the full list.
+    pub count: String,
+    /// Where they are from, for the panel.
+    pub source: String,
     /// Why there is nobody in it. `None` if there is somebody.
-    pub nobody: Option<&'static str>,
+    pub nobody: Option<String>,
 }
 
 /// The full list, which takes the keyboard focus itself.
@@ -46,13 +62,34 @@ impl<'a> List<'a> {
             own: key == self.user,
         }
     }
+
+    fn label(&self, key: PersonKey) -> Option<&'static str> {
+        let label = match self.view {
+            View::Followers => "You follow",
+            _ => "Follows you",
+        };
+        (key != self.user && self.listing.is_marked(key)).then_some(label)
+    }
 }
 
-/// The full list, with search. `count` says how many there are. `selected` is whose profile
-/// shows beside it. `width` is that of the whole main area.
+/// The filters for a list of people, by name.
+fn filters(view: View) -> [(&'static str, Filter); 2] {
+    let other = match view {
+        View::Followers => ("You do not follow", Filter::Unmarked),
+        _ => ("Follow you back", Filter::Marked),
+    };
+    [("Everyone", Filter::Everyone), other]
+}
+
+/// A row of the panel beside the notes.
+pub fn panel_row_id(view: View, person: PersonKey) -> Id {
+    Id::new(format!("panel-{}-{}", view.name(), person.to_hex()))
+}
+
+/// The full list, with search and filters. `selected` is whose profile shows beside it. `width` is that of the whole main area.
 pub fn people<'a>(
     list: List<'a>,
-    count: String,
+    summary: Summary,
     selected: Option<PersonKey>,
     width: f32,
 ) -> Element<'a, Message> {
@@ -60,8 +97,9 @@ pub fn people<'a>(
         listing, people, ..
     } = list;
     let rows = listing.rows(people);
+    let count = summary.nobody.is_none().then_some(summary.count);
     let content: Element<'a, Message> = if rows.is_empty() {
-        let why = list.nobody.map_or_else(|| no_match(listing), str::to_owned);
+        let why = summary.nobody.unwrap_or_else(|| no_match(list));
         widget::container(secondary(why))
             .padding(PADDING)
             .width(Length::Fill)
@@ -84,7 +122,7 @@ pub fn people<'a>(
                     person,
                     Id::new(format!("person-{}", key.to_hex())),
                     line.unwrap_or_default(),
-                    None,
+                    list.label(key),
                     ROW,
                     selected == Some(key),
                 );
@@ -99,7 +137,7 @@ pub fn people<'a>(
                     .into()
             },
         )
-        .on_view(Message::PeopleSeen)
+        .on_view(move |row| Message::PeopleSeen(list.view, row))
         .into()
     };
     // Someone not found yet may be among those still loading.
@@ -115,8 +153,15 @@ pub fn people<'a>(
         .into()
 }
 
-fn no_match(listing: &Listing) -> String {
-    format!("Nothing matches “{}”.", listing.query().trim())
+/// Why the search and filter find nobody.
+fn no_match(list: List<'_>) -> String {
+    match list.view {
+        _ if list.listing.is_searching() => {
+            format!("Nothing matches “{}”.", list.listing.query().trim())
+        }
+        View::Followers => "You follow everyone found so far.".into(),
+        _ => "Nobody you follow has been found following you.".into(),
+    }
 }
 
 fn secondary<'a>(text: String) -> widget::Text<'a, cosmic::Theme> {
@@ -128,11 +173,15 @@ fn on_one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The heading, count and search, which stay put while the list scrolls.
-fn header(list: List<'_>, count: String, width: f32) -> Element<'_, Message> {
+/// The heading, count, filters and search, which stay put while the list scrolls.
+fn header(list: List<'_>, count: Option<String>, width: f32) -> Element<'_, Message> {
     let heading = widget::text::title3(list.view.heading());
-    let count = list.nobody.is_none().then(|| secondary(count));
-    let heading: Element<'_, Message> = if width >= ONE_LINE {
+    let count = count.map(secondary);
+    let one_line = match list.view {
+        View::Followers => ONE_LINE_FOLLOWERS,
+        _ => ONE_LINE,
+    };
+    let heading: Element<'_, Message> = if width >= one_line {
         widget::Row::new()
             .align_y(Alignment::End)
             .push(heading.width(Length::Fill))
@@ -143,32 +192,57 @@ fn header(list: List<'_>, count: String, width: f32) -> Element<'_, Message> {
     };
     let search = widget::search_input("Search people", list.listing.query())
         .id(Id::new("people-search"))
-        .on_input(Message::SearchPeople)
-        .on_clear(Message::SearchPeople(String::new()))
+        .on_input(move |query| Message::SearchPeople(list.view, query))
+        .on_clear(Message::SearchPeople(list.view, String::new()))
         .width(Length::Fill);
+    let filters = list.listing.can_filter().then(|| {
+        tabs(
+            filters(list.view).map(|(name, filter)| {
+                let id = Id::new(format!("people-tab-{name}"));
+                let message = Message::FilterPeople(list.view, filter);
+                (name, id, filter == list.listing.filter(), message)
+            }),
+            width < TIGHT,
+        )
+    });
+    let controls: Element<'_, Message> = if width >= FILTERS_ONE_LINE {
+        widget::Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push_maybe(filters)
+            .push(search)
+            .into()
+    } else {
+        widget::Column::new()
+            .spacing(8)
+            .push_maybe(filters)
+            .push(search)
+            .into()
+    };
     widget::Column::new()
         .spacing(14)
         .padding([20, PADDING, 16, PADDING])
         .push(heading)
-        .push(search)
+        .push(controls)
         .into()
 }
 
-/// The panel beside the notes. `source` says where the list is from.
-pub fn people_panel<'a>(list: List<'a>, source: &'a str) -> Element<'a, Message> {
+/// The panel beside the notes.
+pub fn people_panel<'a>(list: List<'a>, summary: Summary) -> Element<'a, Message> {
     let everyone = list.listing.everyone();
     let mut heading = widget::Row::new()
         .spacing(6)
         .push(widget::text::heading(list.view.heading()));
-    if list.nobody.is_none() {
-        heading = heading
-            .push(widget::text::heading(everyone.len().to_string()).class(theme::SECONDARY_TEXT));
+    let mut text = widget::Column::new().width(Length::Fill);
+    if summary.nobody.is_none() {
+        let number = widget::text::heading(summary.number.to_string());
+        heading = heading.push(number.class(theme::SECONDARY_TEXT));
+        text = text.push(heading);
+        text = text.push(widget::text::caption(summary.source).class(theme::SECONDARY_TEXT));
+    } else {
+        text = text.push(heading);
     }
-    let text = widget::Column::new()
-        .width(Length::Fill)
-        .push(heading)
-        .push(widget::text::caption(source).class(theme::SECONDARY_TEXT));
-    let view_all = list
+    let view_all = summary
         .nobody
         .is_none()
         .then(|| widget::button::text("View all").on_press(Message::Show(list.view)));
@@ -177,13 +251,13 @@ pub fn people_panel<'a>(list: List<'a>, source: &'a str) -> Element<'a, Message>
         .padding([12, 12, 8, 20])
         .push(text)
         .push_maybe(view_all);
-    let content: Element<'a, Message> = if let Some(nobody) = list.nobody {
-        widget::container(secondary(nobody.to_owned()))
+    let content: Element<'a, Message> = if let Some(nobody) = summary.nobody {
+        widget::container(secondary(nobody))
             .padding([0, 20, 12, 20])
             .into()
     } else {
         LongList::new(
-            Id::new("people-panel"),
+            Id::new(format!("people-panel-{}", list.view.name())),
             &list.listing.scroll_beside,
             everyone.len(),
             |index| everyone[index],
@@ -191,12 +265,12 @@ pub fn people_panel<'a>(list: List<'a>, source: &'a str) -> Element<'a, Message>
                 let key = everyone[index];
                 let person = list.person(key);
                 let nip05 = person.profile.and_then(Profile::nip05).unwrap_or_default();
-                let id = Id::new(format!("panel-person-{}", key.to_hex()));
-                let row = person_row(person, id, nip05, None, PANEL_ROW, false);
+                let id = panel_row_id(list.view, key);
+                let row = person_row(person, id, nip05, list.label(key), PANEL_ROW, false);
                 widget::container(row).padding([0, 8]).into()
             },
         )
-        .on_view(Message::PeopleSeenBeside)
+        .on_view(move |row| Message::PeopleSeenBeside(list.view, row))
         // Those keys are for the main area.
         .without_page_keys()
         .into()

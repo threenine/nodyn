@@ -13,7 +13,7 @@ use nostr_sqlite::store::NostrSqlite;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tokio::sync::OwnedMutexGuard;
 
-use super::Accounts;
+use super::{Accounts, remove_database};
 
 const FILE_NAME: &str = "events.sqlite3";
 
@@ -66,6 +66,11 @@ impl Database {
             database.keep_in_memory(&error.to_string()).await;
         }
         database
+    }
+
+    /// The account's folder. `None` while the events are only in memory.
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
     }
 
     /// Stores an event if it is one Nodyn keeps, and applies it if it is a deletion.
@@ -239,10 +244,12 @@ impl Database {
         eprintln!("nodyn: the saved events are unreadable, so they will be fetched again: {error}");
         // Closes the file. Deleting an open SQLite file can damage its replacement.
         self.events = None;
-        let removed = match tokio::fs::remove_dir_all(&folder).await {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(Error::from(error)),
-            _ => Ok(()),
-        };
+        // Not the whole folder, which holds the followers too.
+        let file = folder.join(FILE_NAME);
+        let removed = tokio::task::spawn_blocking(move || remove_database(&file))
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
+            .map_err(Error::from);
         let replaced = match removed {
             Ok(()) => self.open_file().await,
             Err(error) => Err(error),
