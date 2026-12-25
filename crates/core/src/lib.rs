@@ -7,8 +7,8 @@
 //! Nodyn never receives, stores, generates or logs the user's private key. Every
 //! signature, encryption and decryption goes to a remote signer over NIP-46.
 //!
-//! The `signer` feature enables [`signer`] and [`session`], and the `reader` feature
-//! enables [`reader`] and [`store`]. The applet leaves both off: it only reads
+//! The `signer` feature enables [`signer`], [`sign_in_relays`] and [`session`], and the
+//! `reader` feature enables [`reader`] and [`store`]. The applet leaves both off: it only reads
 //! [`account::AccountState`].
 
 pub mod account;
@@ -16,6 +16,8 @@ pub mod account;
 pub mod reader;
 #[cfg(feature = "signer")]
 pub mod session;
+#[cfg(feature = "signer")]
+pub mod sign_in_relays;
 #[cfg(feature = "signer")]
 pub mod signer;
 #[cfg(feature = "reader")]

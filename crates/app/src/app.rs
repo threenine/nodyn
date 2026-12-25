@@ -15,12 +15,13 @@ use nodyn_core::reader::{
     self, About, Reader, ReaderSettings, RelayState, Request, RequestId, Unavailable, Update,
 };
 use nodyn_core::session::{KeyringStore, Session, SessionStore};
+use nodyn_core::sign_in_relays::SignInRelays;
 use nodyn_core::signer::{
     self, AuthUrlCallback, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
 };
 use nodyn_core::store::Accounts;
 
-use crate::views::{self, Home, Panel, View};
+use crate::views::{self, Home, Panel, RelayEditor, View};
 use crate::widgets;
 
 /// Launch flags. Later this will carry `--open <id>` from the applet.
@@ -56,6 +57,8 @@ enum Account {
     WaitingForScan {
         uri: String,
         qr: Option<Box<qr_code::Data>>,
+        /// The relays in the link.
+        relays: SignInRelays,
     },
     /// Signed in. The `npub` comes from the saved session, so it shows even while
     /// the signer cannot be reached.
@@ -225,6 +228,12 @@ pub enum Message {
     ToggleBunkerVisible,
     ConnectBunker,
     ShowQrCode,
+    EditRelays,
+    RelayInput(Typed),
+    AddRelay,
+    RemoveRelay(usize),
+    SaveRelays,
+    CancelRelays,
     CopyUri,
     CopyNpub,
     Cancel,
@@ -247,6 +256,10 @@ pub struct App {
     account: Account,
     bunker_input: Typed,
     bunker_visible: bool,
+    /// Where a signer answers a QR code. `None` until the user has chosen.
+    sign_in_relays: Option<SignInRelays>,
+    /// Open while the user chooses their sign-in relays.
+    relay_editor: Option<RelayEditor>,
     error: Option<String>,
     /// Aborts the sign-in or reconnect in progress.
     pending: Option<Handle>,
@@ -283,11 +296,16 @@ impl cosmic::Application for App {
             let accounts = accounts.clone();
             async move { Message::Loaded(load_session(&accounts).await) }
         });
+        let sign_in_relays = SignInRelays::load();
+        // Ask the first time Nodyn runs, before anything uses a relay.
+        let relay_editor = sign_in_relays.is_none().then(RelayEditor::first_time);
         let app = Self {
             core,
             account: Account::Restoring,
             bunker_input: Typed::default(),
             bunker_visible: false,
+            sign_in_relays,
+            relay_editor,
             error: None,
             pending: None,
             attempt: 0,
@@ -333,12 +351,15 @@ impl cosmic::Application for App {
         let content = match &self.account {
             Account::Restoring => views::waiting("Loading your sign-in…", None),
             Account::SigningOut => views::waiting("Signing out…", None),
-            Account::SignedOut => views::sign_in(&self.bunker_input, self.bunker_visible),
+            Account::SignedOut => match &self.relay_editor {
+                Some(editor) => views::relays(editor),
+                None => views::sign_in(&self.bunker_input, self.bunker_visible),
+            },
             Account::WaitingForBunker => views::waiting(
                 "Waiting for your signer. Approve the connection there if it asks.",
                 Some(Message::Cancel),
             ),
-            Account::WaitingForScan { qr, .. } => views::scan(qr.as_deref()),
+            Account::WaitingForScan { qr, relays, .. } => views::scan(qr.as_deref(), relays),
             Account::SignedIn { npub, link, .. } => {
                 return views::home(self.home, npub, link, self.error.as_deref());
             }
@@ -350,11 +371,14 @@ impl cosmic::Application for App {
         }
         column = column.push(content);
 
-        widget::container(column)
+        // A long relay list does not fit a small window.
+        let content = widget::container(column)
+            .width(Length::Fill)
+            .padding(24)
+            .align_x(Alignment::Center);
+        widget::container(widget::scrollable(content))
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(24)
-            .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .into()
     }
@@ -366,6 +390,36 @@ impl cosmic::Application for App {
             Message::ToggleBunkerVisible => self.bunker_visible = !self.bunker_visible,
             Message::ConnectBunker => return self.connect_bunker(),
             Message::ShowQrCode => return self.show_qr_code(),
+            Message::EditRelays => {
+                self.relay_editor = Some(match &self.sign_in_relays {
+                    Some(relays) => RelayEditor::change(relays.clone()),
+                    None => RelayEditor::first_time(),
+                });
+            }
+            Message::RelayInput(text) => {
+                if let Some(editor) = &mut self.relay_editor {
+                    editor.input = text;
+                    editor.error = None;
+                }
+            }
+            Message::AddRelay => {
+                if let Some(editor) = &mut self.relay_editor {
+                    editor.add_typed();
+                }
+            }
+            Message::RemoveRelay(index) => {
+                if let Some(editor) = &mut self.relay_editor {
+                    editor.relays.remove(index);
+                    editor.error = None;
+                }
+            }
+            Message::SaveRelays => self.save_relays(),
+            Message::CancelRelays => {
+                // The first time, there is nothing to go back to.
+                if self.sign_in_relays.is_some() {
+                    self.relay_editor = None;
+                }
+            }
             Message::CopyUri => {
                 if let Account::WaitingForScan { uri, .. } = &self.account {
                     return cosmic::iced::clipboard::write(uri.clone());
@@ -625,12 +679,38 @@ impl App {
         })
     }
 
+    /// Keeps the relays the user chose, once there is at least one and nothing typed is
+    /// left out.
+    fn save_relays(&mut self) {
+        let Some(editor) = &mut self.relay_editor else {
+            return;
+        };
+        if !editor.input.0.trim().is_empty() && !editor.add_typed() {
+            return;
+        }
+        if editor.relays.is_empty() {
+            return;
+        }
+        let relays = editor.relays.clone();
+        self.relay_editor = None;
+        // Still used until Nodyn closes if they cannot be saved.
+        self.error = relays
+            .save()
+            .err()
+            .map(|error| format!("Your sign-in relays could not be saved: {error}"));
+        self.sign_in_relays = Some(relays);
+    }
+
     fn show_qr_code(&mut self) -> Task<cosmic::Action<Message>> {
-        let request = NostrConnectRequest::new();
+        let Some(relays) = self.sign_in_relays.clone() else {
+            self.relay_editor = Some(RelayEditor::first_time());
+            return Task::none();
+        };
+        let request = NostrConnectRequest::new(&relays);
         let uri = request.uri();
         let qr = qr_code::Data::new(&uri).ok().map(Box::new);
         self.error = None;
-        self.account = Account::WaitingForScan { uri, qr };
+        self.account = Account::WaitingForScan { uri, qr, relays };
         self.start(move |attempt| async move {
             let result = sign_in(request.connect(open_auth_url()).await).await;
             Message::SignInFinished(attempt, result)
@@ -803,6 +883,8 @@ mod tests {
             account: Account::Restoring,
             bunker_input: Typed::default(),
             bunker_visible: false,
+            sign_in_relays: None,
+            relay_editor: None,
             error: None,
             pending: None,
             attempt: 0,
@@ -852,6 +934,71 @@ mod tests {
         let _ = app.update(Message::OpenAccount);
         app.show_home("npub1".into(), Link::Offline, None);
         assert_eq!(app.home, Home::default());
+    }
+
+    fn relay_list(app: &App) -> Vec<&str> {
+        let editor = app.relay_editor.as_ref().unwrap();
+        editor.relays.iter().collect()
+    }
+
+    #[test]
+    fn a_qr_code_needs_the_user_to_choose_relays_first() {
+        let mut app = signed_in();
+        app.account = Account::SignedOut;
+        let _ = app.update(Message::ShowQrCode);
+        assert!(matches!(app.account, Account::SignedOut));
+        assert!(!relay_list(&app).is_empty());
+        // There is no earlier choice to go back to.
+        let _ = app.update(Message::CancelRelays);
+        assert!(app.relay_editor.is_some());
+    }
+
+    #[test]
+    fn changing_relays_can_be_cancelled() {
+        let mut app = signed_in();
+        app.account = Account::SignedOut;
+        let chosen = SignInRelays::suggested();
+        app.sign_in_relays = Some(chosen.clone());
+        let _ = app.update(Message::EditRelays);
+        let _ = app.update(Message::RemoveRelay(0));
+        let _ = app.update(Message::RelayInput(Typed("relay.example".into())));
+        let _ = app.update(Message::AddRelay);
+        assert_eq!(relay_list(&app).last(), Some(&"wss://relay.example"));
+        let _ = app.update(Message::CancelRelays);
+        assert!(app.relay_editor.is_none());
+        assert_eq!(app.sign_in_relays, Some(chosen));
+    }
+
+    /// Neither of these saves, so the test leaves the real settings alone.
+    #[test]
+    fn relays_are_not_saved_with_a_mistake_or_none_at_all() {
+        let mut app = signed_in();
+        app.account = Account::SignedOut;
+        let _ = app.update(Message::EditRelays);
+        let _ = app.update(Message::RelayInput(Typed("ws://relay.example".into())));
+        let _ = app.update(Message::SaveRelays);
+        let editor = app.relay_editor.as_ref().unwrap();
+        assert!(editor.error.is_some());
+        assert_eq!(editor.input.0, "ws://relay.example");
+
+        let _ = app.update(Message::RelayInput(Typed::default()));
+        for _ in 0..relay_list(&app).len() {
+            let _ = app.update(Message::RemoveRelay(0));
+        }
+        let _ = app.update(Message::SaveRelays);
+        assert!(app.relay_editor.is_some() && app.sign_in_relays.is_none());
+    }
+
+    #[test]
+    fn a_private_key_does_not_stay_in_the_relay_field() {
+        let mut app = signed_in();
+        app.account = Account::SignedOut;
+        let _ = app.update(Message::EditRelays);
+        let key = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
+        let _ = app.update(Message::RelayInput(Typed(key.into())));
+        let _ = app.update(Message::AddRelay);
+        let editor = app.relay_editor.as_ref().unwrap();
+        assert!(editor.input.0.is_empty() && editor.error.is_some());
     }
 
     #[tokio::test]
