@@ -9,7 +9,7 @@ use cosmic::iced::widget::qr_code;
 use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
-use nodyn_core::account::{AccountState, shorten_npub, state_config};
+use nodyn_core::account::{AccountState, state_config};
 use nodyn_core::reader::{
     self, About, Reader, ReaderSettings, RelayState, Request, Unavailable, Update,
 };
@@ -18,6 +18,8 @@ use nodyn_core::signer::{
     self, AuthUrlCallback, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
 };
 use nodyn_core::store::Accounts;
+
+use crate::views;
 
 /// Launch flags. Later this will carry `--open <id>` from the applet.
 #[derive(Debug, Clone, Default)]
@@ -31,7 +33,7 @@ impl CosmicFlags for Flags {
 /// Text typed into the bunker field. It may hold a connection secret, or a private key
 /// pasted by mistake, so it never appears in `Debug` output.
 #[derive(Clone, Default)]
-pub struct Typed(String);
+pub struct Typed(pub String);
 
 impl fmt::Debug for Typed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -65,7 +67,7 @@ enum Account {
 }
 
 /// The connection to the signer while signed in.
-enum Link {
+pub enum Link {
     Connected(RemoteSigner),
     /// Reconnecting from the saved session.
     Reconnecting,
@@ -298,15 +300,15 @@ impl cosmic::Application for App {
 
     fn view(&self) -> Element<'_, Message> {
         let content = match &self.account {
-            Account::Restoring => waiting("Loading your sign-in…", None),
-            Account::SigningOut => waiting("Signing out…", None),
-            Account::SignedOut => self.sign_in_view(),
-            Account::WaitingForBunker => waiting(
+            Account::Restoring => views::waiting("Loading your sign-in…", None),
+            Account::SigningOut => views::waiting("Signing out…", None),
+            Account::SignedOut => views::sign_in(&self.bunker_input, self.bunker_visible),
+            Account::WaitingForBunker => views::waiting(
                 "Waiting for your signer. Approve the connection there if it asks.",
                 Some(Message::Cancel),
             ),
-            Account::WaitingForScan { qr, .. } => scan_view(qr.as_deref()),
-            Account::SignedIn { npub, link, .. } => account_view(npub, link),
+            Account::WaitingForScan { qr, .. } => views::scan(qr.as_deref()),
+            Account::SignedIn { npub, link, .. } => views::account(npub, link),
         };
 
         let mut column = widget::Column::new().spacing(16).max_width(480);
@@ -598,125 +600,6 @@ impl App {
         self.pending = Some(handle);
         task
     }
-
-    fn sign_in_view(&self) -> Element<'_, Message> {
-        let input = widget::secure_input(
-            "bunker://…",
-            self.bunker_input.0.as_str(),
-            Some(Message::ToggleBunkerVisible),
-            !self.bunker_visible,
-        )
-        .on_input(|text| Message::BunkerInput(Typed(text)))
-        .on_submit(|_| Message::ConnectBunker);
-
-        widget::Column::new()
-            .spacing(16)
-            .push(widget::text::title3("Sign in to Nodyn"))
-            .push(widget::text::body(
-                "Nodyn signs through your remote signer, such as Bancwr or Symudol. \
-                 It never asks for your private key.",
-            ))
-            .push(
-                widget::settings::section()
-                    .title("Paste a connection link")
-                    .add(widget::Column::new().spacing(8).push(input).push(
-                        widget::button::suggested("Connect").on_press(Message::ConnectBunker),
-                    )),
-            )
-            .push(
-                widget::settings::section()
-                    .title("Or scan with your signer")
-                    .add(widget::button::standard("Show QR code").on_press(Message::ShowQrCode)),
-            )
-            .into()
-    }
-}
-
-fn waiting(text: &str, cancel: Option<Message>) -> Element<'_, Message> {
-    let mut column = widget::Column::new()
-        .spacing(16)
-        .align_x(Alignment::Center)
-        .push(widget::progress_bar::indeterminate_circular())
-        .push(widget::text::body(text));
-    if let Some(cancel) = cancel {
-        column = column.push(widget::button::standard("Cancel").on_press(cancel));
-    }
-    column.into()
-}
-
-fn scan_view(qr: Option<&qr_code::Data>) -> Element<'_, Message> {
-    let mut column = widget::Column::new()
-        .spacing(16)
-        .align_x(Alignment::Center)
-        .push(widget::text::title3("Scan with your signer"))
-        .push(widget::text::body(
-            "Scan this code with a signer app such as Symudol, or copy the link into your signer.",
-        ));
-    if let Some(qr) = qr {
-        column = column.push(widget::qr_code(qr).total_size(240));
-    }
-    column
-        .push(
-            widget::Row::new()
-                .spacing(8)
-                .push(widget::button::standard("Copy link").on_press(Message::CopyUri))
-                .push(widget::button::standard("Cancel").on_press(Message::Cancel)),
-        )
-        .push(widget::text::caption("Waiting for your signer…"))
-        .into()
-}
-
-fn account_view<'a>(npub: &str, link: &Link) -> Element<'a, Message> {
-    // The whole key is one long word that does not fit the section, so show it
-    // shortened. Copy gives the whole key.
-    let public_key = widget::Row::new()
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .push(widget::text::body(shorten_npub(npub)).width(Length::Fill))
-        .push(widget::button::standard("Copy").on_press(Message::CopyNpub));
-
-    let status: Element<'_, Message> = match link {
-        Link::Connected(_) => widget::text::body("Connected to your signer.").into(),
-        Link::Reconnecting => widget::Row::new()
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .push(widget::progress_bar::indeterminate_circular().size(16.0))
-            .push(widget::text::body("Reconnecting to your signer…"))
-            .into(),
-        Link::Offline => widget::Column::new()
-            .spacing(8)
-            .push(widget::text::body(
-                "Your signer cannot be reached, so Nodyn cannot sign or post. Reading still works.",
-            ))
-            .push(widget::button::standard("Try again").on_press(Message::Retry))
-            .into(),
-        Link::Refused => widget::Column::new()
-            .spacing(8)
-            .push(widget::text::body(
-                "Your signer refused to reconnect, so Nodyn cannot sign or post. \
-                 If you removed Nodyn from your signer, sign in again. Reading still works.",
-            ))
-            .push(
-                widget::Row::new()
-                    .spacing(8)
-                    .push(widget::button::standard("Try again").on_press(Message::Retry))
-                    // Signing out deletes the refused session and shows the sign-in page.
-                    .push(widget::button::suggested("Sign in again").on_press(Message::SignOut)),
-            )
-            .into(),
-    };
-
-    widget::Column::new()
-        .spacing(16)
-        .push(widget::text::title3("Account"))
-        .push(
-            widget::settings::section()
-                .title("Signed in as")
-                .add(public_key)
-                .add(status),
-        )
-        .push(widget::button::destructive("Sign out").on_press(Message::SignOut))
-        .into()
 }
 
 /// Saves a new session before reporting sign-in, so a restart restores it.

@@ -2,6 +2,7 @@
 
 mod app;
 mod theme;
+mod views;
 
 /// When Nodyn was launched. Read first thing in `main`.
 static LAUNCHED: std::sync::LazyLock<std::time::Instant> =
