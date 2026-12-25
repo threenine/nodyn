@@ -30,11 +30,11 @@ pub const SIGNER_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// Relays offered in a `nostrconnect://` URI, where the signer answers.
 pub const NOSTR_CONNECT_RELAYS: [&str; 2] =
-    ["wss://relay.threenine.services", "wss://relay.nsec.app"];
+    ["wss://relay.threenine.services", "wss://relay.nostr.build"];
 
 /// NIP-46 permissions requested in a `nostrconnect://` URI. Nodyn only reads for now, so
 /// it asks for nothing beyond the public key. Add `sign_event:<kind>` here with the first
-/// feature that publishes that kind.
+/// feature that publishes that kind.ostr.build
 const REQUESTED_PERMISSIONS: &str = "get_public_key";
 
 /// Where the signer can send the user to learn about Nodyn.
