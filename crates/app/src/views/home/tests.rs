@@ -8,6 +8,9 @@ use iced_test::selector;
 use iced_test::simulator::{Simulator, click};
 
 use nodyn_core::profile::Profile;
+use nodyn_core::reader::{
+    Connection, RelayAddress, RelayFailure, RelayRole, RelayState, Unavailable,
+};
 
 use super::*;
 use crate::people::tests::with_open;
@@ -58,6 +61,10 @@ fn known(people: &People) -> Known<'_> {
         notes: no_notes(),
         follows: no_follows(),
         followers: no_followers(),
+        relays: UserRelays {
+            listed: &[],
+            unavailable: None,
+        },
     }
 }
 
@@ -380,4 +387,135 @@ fn focus_survives_a_resize_and_a_panel_closing() {
         let focused = screen.focused(keyboard_view(state)).map(|(id, _)| id);
         assert_eq!(focused.as_ref(), Some(&account), "{size:?}");
     }
+}
+
+fn relay(address: &str, role: RelayRole, connection: Connection) -> RelayState {
+    RelayState {
+        address: RelayAddress::parse(address).unwrap(),
+        role,
+        connection,
+        results: 0,
+        failure: None,
+    }
+}
+
+fn account_with(size: Size, listed: &[RelayState], unavailable: Option<Unavailable>) -> Ui<'_> {
+    let relays = UserRelays {
+        listed,
+        unavailable,
+    };
+    let known = Known {
+        relays,
+        ..known(nobody())
+    };
+    let view = home(ACCOUNT_OPEN, user(), &Link::Offline, known, None);
+    Simulator::with_size(settings(), size, view)
+}
+
+/// As narrow as the window gets, but tall enough for the whole panel.
+const TALL: Size = Size::new(SMALLEST.width, 1200.0);
+
+#[test]
+fn the_account_panel_lists_relays_with_their_role_and_state() {
+    let long = format!("wss://{}.example/path", "relay-".repeat(30));
+    let (both, connected) = (RelayRole::Both, Connection::Connected);
+    let failed = |failure| RelayState {
+        failure: Some(failure),
+        ..relay("wss://a.example", both, connected)
+    };
+    let refused = RelayFailure::Refused("Visit evil.example".into());
+    for (state, [address, role, condition]) in [
+        (
+            relay("wss://a.example", both, connected),
+            ["a.example", "Read and write", "Connected"],
+        ),
+        // Not encrypted, so it says so.
+        (
+            relay("ws://b.example", RelayRole::Read, Connection::Connecting),
+            ["ws://b.example", "Read", "Connecting…"],
+        ),
+        (
+            relay(&long, RelayRole::Write, Connection::Disconnected),
+            [
+                &long["wss://".len()..],
+                "Write",
+                "Not connected. Nodyn will keep trying.",
+            ],
+        ),
+        (
+            failed(RelayFailure::TimedOut),
+            [
+                "a.example",
+                "Read and write",
+                "Connected, but not answering.",
+            ],
+        ),
+        (
+            failed(refused),
+            [
+                "a.example",
+                "Read and write",
+                "Connected, but it refused the last request.",
+            ],
+        ),
+        // It has reconnected since.
+        (
+            failed(RelayFailure::Disconnected),
+            ["a.example", "Read and write", "Connected"],
+        ),
+    ] {
+        let listed = [state];
+        let mut ui = account_with(TALL, &listed, None);
+        for text in [address, role, condition] {
+            in_window(&mut ui, TALL, text);
+        }
+    }
+}
+
+#[test]
+fn the_account_panel_says_why_there_are_no_relays() {
+    for (why, text) in [
+        (None, "Looking for your relay list…"),
+        (
+            Some(Unavailable::NoRelayList),
+            "Nodyn could not find a relay list for your profile.",
+        ),
+        (
+            Some(Unavailable::NoUsableRelays),
+            "Your relay list has no address in it that Nodyn can use.",
+        ),
+        (
+            Some(Unavailable::SignInRelaysUnreachable),
+            "Nodyn could not look for your relay list, because the relays you signed in with \
+             could not be reached.",
+        ),
+    ] {
+        in_window(&mut account_with(TALL, &[], why), TALL, text);
+    }
+}
+
+#[test]
+fn the_account_panel_explains_changing_a_profile_and_signing_out() {
+    let mut ui = account_with(TALL, &[], None);
+    for text in [
+        "To change your profile, use your Diogel signer app.",
+        "Removes this sign-in and everything Nodyn saved from your relays from this computer. \
+         Your notes stay on your relays.",
+    ] {
+        in_window(&mut ui, TALL, text);
+    }
+}
+
+#[test]
+fn many_relays_make_the_account_panel_scroll() {
+    let listed: Vec<_> = (0..30)
+        .map(|n| {
+            let address = format!("wss://relay-{n}.example");
+            relay(&address, RelayRole::Both, Connection::Connected)
+        })
+        .collect();
+    let mut ui = account_with(SMALLEST, &listed, None);
+    let last = ui.find(label("relay-29.example")).unwrap().bounds();
+    let sign_out = ui.find(label("Sign out")).unwrap().bounds();
+    assert!(last.height > 0.0 && last.y > SMALLEST.height && sign_out.y > last.y);
 }

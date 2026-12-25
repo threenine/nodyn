@@ -52,6 +52,15 @@ pub fn sign_in(typed: &Typed, visible: bool) -> Element<'_, Message> {
         .into()
 }
 
+/// What signing out could not delete, with a way to try again.
+pub fn left_behind(what: &str) -> Element<'_, Message> {
+    widget::Column::new()
+        .spacing(8)
+        .push(widget::warning(what).on_close(Message::DismissLeftBehind))
+        .push(widget::button::standard("Try again").on_press(Message::DeleteAgain))
+        .into()
+}
+
 /// A step the user waits for, with an optional way out.
 pub fn waiting(text: &str, cancel: Option<Message>) -> Element<'_, Message> {
     let mut column = widget::Column::new()

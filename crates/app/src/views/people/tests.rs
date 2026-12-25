@@ -76,6 +76,10 @@ impl Window {
                 notes,
                 follows,
                 followers,
+                relays: crate::views::UserRelays {
+                    listed: &[],
+                    unavailable: None,
+                },
             },
             None,
         )

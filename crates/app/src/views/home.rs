@@ -8,7 +8,7 @@ use cosmic::widget;
 use nodyn_core::profile::PersonKey;
 
 use super::people::Summary;
-use super::{List, account, notes, people, people_panel, profile, relation};
+use super::{List, UserRelays, account, notes, people, people_panel, profile, relation};
 use crate::app::{Link, Message};
 use crate::followers::{Followers, Status};
 use crate::follows::{Follows, Nobody};
@@ -78,6 +78,7 @@ pub struct Known<'a> {
     pub notes: &'a Notes,
     pub follows: &'a Follows,
     pub followers: &'a Followers,
+    pub relays: UserRelays<'a>,
 }
 
 /// The whole window below the header. `error` shows above the main area, or above the panel
@@ -94,6 +95,7 @@ pub fn home<'a>(
         notes,
         follows,
         followers,
+        ..
     } = known;
     // Measures the space rather than using libcosmic's window width, which is not adjusted
     // for `COSMIC_SCALE`.
@@ -107,8 +109,9 @@ pub fn home<'a>(
             Some(panel) if selected.is_none() => Some((panel, true)),
             _ => selected.map(|person| (Panel::Profile(person), false)),
         };
-        let open = shown
-            .map(|(panel, can_close)| open_panel(panel, can_close, home.copied, user, link, known));
+        let open = shown.map(|(panel, can_close)| {
+            open_panel(panel, can_close, wide, home.copied, user, link, known)
+        });
         let following = List {
             view: View::Following,
             listing: &follows.listing,
@@ -176,6 +179,7 @@ pub fn home<'a>(
 fn open_panel<'a>(
     panel: Panel,
     can_close: bool,
+    wide: bool,
     copied: bool,
     user: PersonKey,
     link: &'a Link,
@@ -187,7 +191,10 @@ fn open_panel<'a>(
         own: key == user,
     };
     let (title, content) = match panel {
-        Panel::Account => ("Account", account(person(user), copied, link)),
+        Panel::Account => (
+            "Account",
+            account(person(user), copied, link, known.relays, wide),
+        ),
         Panel::Profile(key) => {
             let follows = known.followers.all().contains(&key);
             let relation = (key != user)

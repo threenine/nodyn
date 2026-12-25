@@ -12,7 +12,15 @@ publish.workspace = true
 default = []
 # NIP-46 remote signing and the keyring session store. The app enables this; the
 # applet does not, so it never links nostr-sdk or talks to a signer.
-signer = ["dep:nostr", "dep:nostr-connect", "dep:oo7", "dep:serde_json", "dep:tokio"]
+signer = [
+    "dep:futures",
+    "dep:nostr",
+    "dep:nostr-connect",
+    "dep:nostr-sdk",
+    "dep:oo7",
+    "dep:serde_json",
+    "dep:tokio",
+]
 # Reading from the user's relays, and the local store of what was read. Separate from
 # `signer`, because it needs only the public key. The app enables this; the applet does not.
 reader = [
@@ -38,7 +46,7 @@ futures = { version = "0.3", optional = true }
 # keep it behind the types in `signer`.
 nostr = { version = "0.45.10", optional = true }
 nostr-connect = { version = "=0.45.4", optional = true }
-# Pinned exactly for the same reason, and kept behind the types in `reader`.
+# Pinned exactly for the same reason, and kept behind the types in `reader` and `signer`.
 nostr-sdk = { version = "=0.45.7", optional = true }
 # The local store. Pinned exactly and kept behind the types in `store`.
 nostr-database = { version = "0.45.2", optional = true }
