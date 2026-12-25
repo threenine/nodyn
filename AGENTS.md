@@ -30,7 +30,8 @@ architecture or branch work.
 - Other people's events (`About::FromPeople`) also come only from the relays in the user's
   list. Never contact the relays those people use.
 - No `nostr`, `nostr-sdk` or `nostr-sqlite` type may appear in the public API of
-  `nodyn_core::reader`, `nodyn_core::store`, `nodyn_core::profile` or `nodyn_core::notes`.
+  `nodyn_core::reader`, `nodyn_core::store`, `nodyn_core::profile`, `nodyn_core::notes` or
+  `nodyn_core::follows`.
 - Profiles are read-only: they are changed in the user's signer app. `Profile` leaves out
   `picture`, `banner` and `website`, so no view can load an address someone else chose. Never
   mark a NIP-05 identifier as verified.
@@ -41,6 +42,11 @@ architecture or branch work.
   different link. Links are found there, not with the Nostr library's finder, which can shorten
   an address into one that goes elsewhere. Only `http` and `https` count, the whole address is
   shown, and the address opened is the one shown.
+- The user's follow list goes through `nodyn_core::follows`. The relay addresses in it are never
+  contacted.
+- Profiles are asked for through `People::show`, one set of people for each `Place`, and at most
+  four requests at a time, because relays limit them. Lists of people ask only for those near the
+  view. A search asks for everyone in the list.
 - Never load a link or picture to show a note. `app.rs` opens one with `xdg-open` when the user
   presses it, and checks for `http` or `https` again there.
 - Long lists use `widgets::long_list`, which draws only the rows near the view. Keep its `Scroll`

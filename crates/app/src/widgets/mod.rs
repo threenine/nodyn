@@ -23,9 +23,7 @@ pub use avatar::avatar;
 pub use long_list::{LongList, Scroll};
 pub use note_text::NoteText;
 pub use panel::{card, panel};
-#[allow(unused_imports)] // See `person_row`.
-pub use person::person_row;
-pub use person::{Person, long_text, one_line, profile_header, quiet_button};
+pub use person::{Person, long_text, one_line, person_row, profile_header, quiet_button};
 pub use toolbar::{account_button, toolbar, toolbar_width};
 
 /// The outline of something that has the keyboard focus.
@@ -43,11 +41,16 @@ fn focus_ring(bounds: Rectangle, theme: &cosmic::Theme) -> Quad {
 
 /// Moves the keyboard focus to `target`, or to `otherwise` if that is not in the window.
 pub fn focus_or<Message: 'static>(target: Id, otherwise: Id) -> Task<Message> {
-    task::effect(Action::Widget(Box::new(FocusOr {
+    task::effect(Action::Widget(Box::new(focus_operation(target, otherwise))))
+}
+
+/// What [`focus_or`] runs.
+pub fn focus_operation(target: Id, otherwise: Id) -> impl Operation + 'static {
+    FocusOr {
         target,
         otherwise,
         found: false,
-    })))
+    }
 }
 
 struct FocusOr {

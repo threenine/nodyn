@@ -7,8 +7,9 @@ use cosmic::widget;
 
 use nodyn_core::profile::PersonKey;
 
-use super::{account, notes, profile};
+use super::{List, account, notes, people, people_panel, profile};
 use crate::app::{Link, Message};
+use crate::follows::{Follows, Nobody};
 use crate::notes::Notes;
 use crate::people::People;
 use crate::theme;
@@ -49,15 +50,6 @@ impl View {
             Self::Following | Self::Followers => self.name(),
         }
     }
-
-    /// Stands in for the content until that is built (threenine/workspace#188 and #189).
-    fn placeholder(self) -> &'static str {
-        match self {
-            Self::Notes => "",
-            Self::Following => "Nodyn cannot show who you follow yet.",
-            Self::Followers => "Nodyn cannot show who follows you yet.",
-        }
-    }
 }
 
 /// Opens over the right column, or over the main area in a narrow window.
@@ -72,6 +64,8 @@ pub enum Panel {
 pub struct Home {
     pub view: View,
     pub panel: Option<Panel>,
+    /// Who is selected in a list of people. Their profile shows beside the list if there is room.
+    pub selected: Option<PersonKey>,
     /// Whether the public key in the panel has been copied since it opened.
     pub copied: bool,
 }
@@ -84,6 +78,7 @@ pub fn home<'a>(
     link: &'a Link,
     people: &'a People,
     notes: &'a Notes,
+    follows: &'a Follows,
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
     // Measures the space rather than using libcosmic's window width, which is not adjusted
@@ -91,9 +86,23 @@ pub fn home<'a>(
     widget::responsive(move |size| {
         let wide = size.width >= WIDE;
         let height = size.height - BOTTOM;
-        let open = home
-            .panel
-            .map(|panel| open_panel(panel, home.copied, user, link, people));
+        // There is nothing to close when the selected profile is always beside its list.
+        let selected = home.selected.filter(|_| wide);
+        let shown = match home.panel {
+            Some(Panel::Account) => Some((Panel::Account, true)),
+            Some(panel) if selected.is_none() => Some((panel, true)),
+            _ => selected.map(|person| (Panel::Profile(person), false)),
+        };
+        let open = shown.map(|(panel, can_close)| {
+            open_panel(panel, can_close, home.copied, user, link, people)
+        });
+        let following = List {
+            view: View::Following,
+            listing: &follows.listing,
+            people,
+            user,
+            nobody: follows.nobody().map(nobody),
+        };
 
         let main_width = if wide {
             (size.width - toolbar_width(wide) - 2.0 * GAP) * f32::from(MAIN)
@@ -101,11 +110,21 @@ pub fn home<'a>(
         } else {
             size.width - toolbar_width(wide) - GAP
         };
-        let main_area = || main_area(home.view, notes, people, main_width);
+        let main_area = || match home.view {
+            View::Notes => card(self::notes(notes, people, main_width)),
+            View::Following => {
+                let count = match follows.listing.everyone().len() {
+                    1 => "1 person in your follow list".to_owned(),
+                    count => format!("{count} people in your follow list"),
+                };
+                card(self::people(following, count, selected, main_width))
+            }
+            View::Followers => followers(),
+        };
         let (main, right) = match open {
             Some(panel) if wide => (main_area(), Some(panel)),
             Some(panel) => (panel, None),
-            None => (main_area(), wide.then(lists)),
+            None => (main_area(), wide.then(|| lists(following))),
         };
         let main = widget::Column::new()
             .spacing(GAP)
@@ -125,6 +144,7 @@ pub fn home<'a>(
 
 fn open_panel<'a>(
     panel: Panel,
+    can_close: bool,
     copied: bool,
     user: PersonKey,
     link: &'a Link,
@@ -139,47 +159,44 @@ fn open_panel<'a>(
         Panel::Account => ("Account", account(person(user), copied, link)),
         Panel::Profile(key) => ("Profile", profile(person(key), copied, people.latest())),
     };
-    self::panel(title, Message::ClosePanel, content)
+    self::panel(title, can_close.then_some(Message::ClosePanel), content)
 }
 
-fn main_area<'a>(
-    view: View,
-    notes: &'a Notes,
-    people: &'a People,
-    width: f32,
-) -> Element<'a, Message> {
-    if view == View::Notes {
-        return card(self::notes(notes, people, width));
+fn nobody(why: Nobody) -> &'static str {
+    match why {
+        Nobody::Looking => "Looking for your follow list…",
+        Nobody::Empty => "You are not following anyone yet.",
+        Nobody::NoList => "No follow list found on your relays.",
+        Nobody::Unreachable => "Your relays could not be reached.",
+        Nobody::NoRelays => "Nodyn could not find any relays for your profile.",
     }
+}
+
+/// Stands in for the list of followers until that is built (threenine/workspace#189).
+const NO_FOLLOWERS: &str = "Nodyn cannot show who follows you yet.";
+
+fn followers<'a>() -> Element<'a, Message> {
     card(
         widget::Column::new()
             .spacing(16)
             .padding([20, 24, 24, 24])
-            .push(widget::text::title3(view.heading()))
-            .push(placeholder(view)),
+            .push(widget::text::title3(View::Followers.heading()))
+            .push(widget::text::body(NO_FOLLOWERS).class(theme::SECONDARY_TEXT)),
     )
 }
 
 /// Following above Followers.
-fn lists<'a>() -> Element<'a, Message> {
-    let list = |view: View, portion| {
-        let content = widget::Column::new()
-            .spacing(4)
-            .padding([12, 20])
-            .push(widget::text::heading(view.heading()))
-            .push(placeholder(view));
-        widget::container(card(content)).height(Length::FillPortion(portion))
-    };
+fn lists(following: List<'_>) -> Element<'_, Message> {
+    let followers = widget::Column::new()
+        .spacing(4)
+        .padding([12, 20])
+        .push(widget::text::heading(View::Followers.heading()))
+        .push(widget::text::body(NO_FOLLOWERS).class(theme::SECONDARY_TEXT));
+    let following = people_panel(following, "From your follow list");
     widget::Column::new()
         .spacing(GAP)
-        .push(list(View::Following, 28))
-        .push(list(View::Followers, 25))
-        .into()
-}
-
-fn placeholder<'a>(view: View) -> Element<'a, Message> {
-    widget::text::body(view.placeholder())
-        .class(theme::SECONDARY_TEXT)
+        .push(widget::container(card(following)).height(Length::FillPortion(28)))
+        .push(widget::container(card(followers)).height(Length::FillPortion(25)))
         .into()
 }
 

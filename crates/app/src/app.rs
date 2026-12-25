@@ -24,8 +24,9 @@ use nodyn_core::signer::{
 };
 use nodyn_core::store::Accounts;
 
+use crate::follows::Follows;
 use crate::notes::{NoteNumber, Notes, RowKey, Tab};
-use crate::people::People;
+use crate::people::{Latest, People, Place};
 use crate::views::{self, Home, Panel, RelayEditor, View};
 use crate::widgets;
 
@@ -117,6 +118,7 @@ struct Reading {
     unfinished: HashSet<RequestId>,
     people: People,
     notes: Notes,
+    follows: Follows,
 }
 
 impl Reading {
@@ -126,6 +128,7 @@ impl Reading {
         *self = Self {
             sign_in: self.sign_in + 1,
             notes: user.map(Notes::new).unwrap_or_default(),
+            follows: user.map(Follows::new).unwrap_or_default(),
             ..Self::default()
         };
     }
@@ -142,6 +145,7 @@ impl Reading {
             }
             Update::Unavailable(reason) => {
                 self.unavailable = Some(reason);
+                self.follows.unavailable(reason);
                 self.relays.clear();
             }
             Update::Relays(relays) => {
@@ -159,7 +163,8 @@ impl Reading {
             }
             Update::Finished(request) => {
                 self.unfinished.remove(&request);
-                self.people.finished(request);
+                self.people.finished(request, self.reader.as_ref());
+                self.follows.finished(request);
                 self.notes.finished(request, self.reader.as_ref());
                 self.name_people();
             }
@@ -171,6 +176,8 @@ impl Reading {
             Update::Deleted(events) => {
                 self.people.delete(&events);
                 self.notes.delete(&events);
+                self.follows.delete(&events);
+                self.follows.listing.changed();
             }
             Update::Answered {
                 request,
@@ -179,6 +186,7 @@ impl Reading {
                 ..
             } => {
                 self.people.answered(request, result.is_ok());
+                self.follows.answered(request, result.is_ok());
                 self.notes.answered(request, &result, oldest);
             }
         }
@@ -193,17 +201,36 @@ impl Reading {
         if self.notes.is_searching() {
             self.notes.changed();
         }
+        if self.follows.add(events) {
+            self.show_people();
+        } else if self.follows.listing.is_searching() {
+            self.follows.listing.changed();
+        }
+    }
+
+    /// Asks for the profiles that the lists of people need, once each.
+    fn show_people(&mut self) {
+        let (reader, listing) = (self.reader.as_ref(), &self.follows.listing);
+        for (place, needed) in [
+            (Place::SidePanel, listing.needed_beside()),
+            (Place::List, listing.needed()),
+        ] {
+            self.people.show(reader, place, needed.to_vec());
+        }
     }
 
     /// Asks for the profiles of everyone the notes name, once each.
     fn name_people(&mut self) {
-        self.people.show(self.reader.as_ref(), self.notes.people());
+        let reader = self.reader.as_ref();
+        self.people.show(reader, Place::Notes, self.notes.people());
     }
 
     /// Asks for the newest of everything.
     fn ask_again(&mut self) {
         if let Some(reader) = &self.reader {
-            self.unfinished.extend(request_newest(reader));
+            let [newest, deletions] = request_newest(reader);
+            self.follows.asked(newest);
+            self.unfinished.extend(newest.into_iter().chain(deletions));
             self.unfinished.extend(self.notes.refresh(reader));
             self.people.refresh(reader);
         }
@@ -228,19 +255,16 @@ fn log_timing(events: usize) {
 
 /// Asks for the user's own newest events, apart from notes: profile, follow list and relay
 /// list, then deletions. Separately, so many of one kind cannot crowd out another.
-fn request_newest(reader: &Reader) -> Vec<RequestId> {
-    [(vec![0, 3, 10002], 10), (vec![5], 500)]
-        .into_iter()
-        // `None` means reading has stopped, which ends the subscription too.
-        .filter_map(|(kinds, limit)| {
-            reader.request(Request {
-                about: About::FromUser,
-                kinds,
-                limit,
-                until: None,
-            })
+fn request_newest(reader: &Reader) -> [Option<RequestId>; 2] {
+    // `None` means reading has stopped, which ends the subscription too.
+    [(vec![0, 3, 10002], 10), (vec![5], 500)].map(|(kinds, limit)| {
+        reader.request(Request {
+            about: About::FromUser,
+            kinds,
+            limit,
+            until: None,
         })
-        .collect()
+    })
 }
 
 /// Runs the reader for one sign-in. iced drops the stream when the subscription ends,
@@ -307,6 +331,11 @@ pub enum Message {
     /// The last row of the notes in view.
     NotesSeen(usize),
     ShowAll(NoteNumber),
+    SearchPeople(String),
+    /// The last row of the full list of people in view.
+    PeopleSeen(usize),
+    /// The same, for the panel beside the notes.
+    PeopleSeenBeside(usize),
     CopyNote(NoteNumber),
     /// Opens a link from a note in the browser.
     OpenLink(WebLink),
@@ -436,9 +465,14 @@ impl cosmic::Application for App {
             ),
             Account::WaitingForScan { qr, relays, .. } => views::scan(qr.as_deref(), relays),
             Account::SignedIn { user, link, .. } => {
-                let Reading { people, notes, .. } = &self.reading;
+                let Reading {
+                    people,
+                    notes,
+                    follows,
+                    ..
+                } = &self.reading;
                 let error = self.error.as_deref();
-                return views::home(self.home, *user, link, people, notes, error);
+                return views::home(self.home, *user, link, people, notes, follows, error);
             }
         };
 
@@ -534,6 +568,7 @@ impl cosmic::Application for App {
                     log_timing(events.len());
                 }
                 self.reading.update(sign_in, update);
+                self.select_first();
             }
             Message::DismissError => self.error = None,
             Message::Show(view) => {
@@ -542,10 +577,14 @@ impl cosmic::Application for App {
                     view,
                     ..Home::default()
                 };
+                // Leaving the list ends its search too, which needs everyone's profile.
+                self.reading.follows.listing.open();
+                self.reading.show_people();
+                self.select_first();
             }
             Message::Refresh => self.reading.refresh(),
             Message::OpenAccount => {
-                self.reading.people.close();
+                self.close_profile();
                 self.open_panel(Panel::Account, widgets::account_button());
             }
             Message::OpenProfile(person, opener) => {
@@ -566,6 +605,18 @@ impl cosmic::Application for App {
                 notes.seen(row, reader.as_ref());
             }
             Message::ShowAll(note) => self.reading.notes.show_all(note),
+            Message::SearchPeople(query) => {
+                self.reading.follows.listing.search(query);
+                self.reading.show_people();
+            }
+            Message::PeopleSeen(row) => {
+                self.reading.follows.listing.seen(row);
+                self.reading.show_people();
+            }
+            Message::PeopleSeenBeside(row) => {
+                self.reading.follows.listing.seen_beside(row);
+                self.reading.show_people();
+            }
             Message::CopyNote(note) => {
                 if let Some(text) = self.reading.notes.copy(note) {
                     return cosmic::iced::clipboard::write(text);
@@ -583,8 +634,40 @@ impl cosmic::Application for App {
 impl App {
     fn open_profile(&mut self, person: PersonKey, opener: widget::Id) {
         let Reading { reader, people, .. } = &mut self.reading;
-        people.open(reader.as_ref(), person);
+        // Already open beside the list, unless its relays could not be reached.
+        let is_open = self.home.selected == Some(person) && people.latest() != Latest::Unreachable;
+        if !is_open {
+            people.open(reader.as_ref(), person);
+        }
+        if self.home.view != View::Notes {
+            self.home.selected = Some(person);
+        }
         self.open_panel(Panel::Profile(person), opener);
+    }
+
+    /// Selects the first person when a list is open and nobody is selected yet, even if the
+    /// window is too narrow to show their profile beside it.
+    fn select_first(&mut self) {
+        let Reading {
+            reader,
+            people,
+            follows,
+            ..
+        } = &mut self.reading;
+        if self.home.view == View::Following
+            && self.home.selected.is_none()
+            && let Some(first) = follows.listing.everyone().first()
+        {
+            self.home.selected = Some(*first);
+            people.open(reader.as_ref(), *first);
+        }
+    }
+
+    /// Forgets the open profile's latest note, unless it still shows beside a list.
+    fn close_profile(&mut self) {
+        if self.home.selected.is_none() {
+            self.reading.people.close();
+        }
     }
 
     fn open_panel(&mut self, panel: Panel, opener: widget::Id) {
@@ -596,14 +679,27 @@ impl App {
 
     /// Closes the open panel, if any, and puts keyboard focus back on what opened it.
     fn close_panel(&mut self) -> Task<cosmic::Action<Message>> {
-        self.reading.people.close();
+        self.close_profile();
         self.home.copied = false;
-        if let Some(note) = self.opener_note.take() {
-            self.reading.notes.scroll.reveal(RowKey::Note(note));
+        let Reading { notes, follows, .. } = &self.reading;
+        let in_note = self.opener_note.take();
+        let list = if self.home.view == View::Notes {
+            views::notes_list_id()
+        } else {
+            views::people_list_id()
+        };
+        // Focus can only return to a row that is in view.
+        match (in_note, self.home.panel) {
+            (Some(note), _) => notes.scroll.reveal(RowKey::Note(note)),
+            (None, Some(Panel::Profile(person))) if self.home.view == View::Notes => {
+                follows.listing.scroll_beside.reveal(person);
+            }
+            (None, Some(Panel::Profile(person))) => follows.listing.scroll.reveal(person),
+            _ => {}
         }
         match (self.home.panel.take(), self.opener.take()) {
             // The note it was in may have been deleted meanwhile.
-            (Some(_), Some(opener)) => widgets::focus_or(opener, views::list_id()),
+            (Some(_), Some(opener)) => widgets::focus_or(opener, list),
             _ => Task::none(),
         }
     }
@@ -1110,7 +1206,7 @@ mod tests {
         let (_updates, reader) = people::tests::reader().await;
         let mut app = signed_in();
         let sign_in = app.reading.sign_in;
-        let request = request_newest(&reader)[0];
+        let request = request_newest(&reader)[0].unwrap();
         let saved = Update::Saved {
             request,
             events: notes,
@@ -1175,7 +1271,7 @@ mod tests {
     #[tokio::test]
     async fn signing_in_again_forgets_everyone() {
         let (_updates, reader) = people::tests::reader().await;
-        let request = request_newest(&reader)[0];
+        let request = request_newest(&reader)[0].unwrap();
         let mut app = signed_in();
         let sign_in = app.reading.sign_in;
         let found = || {
@@ -1213,6 +1309,96 @@ mod tests {
         let _ = app.update(Message::OpenAccount);
         app.show_home(user(), Link::Offline, None);
         assert_eq!(app.home, Home::default());
+    }
+
+    fn person(number: u32) -> PersonKey {
+        PersonKey::from_hex(&format!("{number:064x}")).unwrap()
+    }
+
+    /// Tells the app of a follow list with these people, oldest follow first.
+    async fn follow(app: &mut App, created_at: u64, people: &[PersonKey]) {
+        let (_updates, reader) = people::tests::reader().await;
+        let list = crate::follows::tests::list(user(), created_at, people);
+        let update = Update::Saved {
+            request: request_newest(&reader)[0].unwrap(),
+            events: vec![list],
+        };
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, update));
+    }
+
+    #[tokio::test]
+    async fn the_first_person_is_selected_when_the_list_opens_or_arrives() {
+        let mut app = signed_in();
+        follow(&mut app, 1, &[person(1), person(2)]).await;
+        // Only in the list, not beside the notes.
+        assert_eq!(app.home.selected, None);
+        let _ = app.update(Message::Show(View::Following));
+        assert_eq!((app.home.selected, app.home.panel), (Some(person(2)), None));
+
+        let mut app = signed_in();
+        let _ = app.update(Message::Show(View::Following));
+        assert_eq!(app.home.selected, None);
+        follow(&mut app, 1, &[person(1), person(2)]).await;
+        assert_eq!(app.home.selected, Some(person(2)));
+        // A newer list and a search both leave it.
+        follow(&mut app, 2, &[person(1), person(2), person(3)]).await;
+        let _ = app.update(Message::SearchPeople("nobody".into()));
+        assert_eq!(app.home.selected, Some(person(2)));
+
+        // Opening the list again starts afresh.
+        let _ = app.update(Message::Show(View::Notes));
+        assert_eq!(app.home.selected, None);
+        let _ = app.update(Message::Show(View::Following));
+        assert_eq!(app.home.selected, Some(person(3)));
+        assert!(app.reading.follows.listing.query().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_a_panel_goes_back_to_whoever_is_selected() {
+        let mut app = signed_in();
+        follow(&mut app, 1, &[person(1), person(2)]).await;
+        let _ = app.update(Message::Show(View::Following));
+        let row = widget::Id::new("row");
+        let _ = app.update(Message::OpenProfile(person(1), row));
+        assert_eq!(app.home.panel, Some(Panel::Profile(person(1))));
+        let _ = app.update(Message::OpenAccount);
+        assert_eq!(app.home.panel, Some(Panel::Account));
+        assert_eq!(app.update(Message::ClosePanel).units(), 1);
+        assert_eq!((app.home.selected, app.home.panel), (Some(person(1)), None));
+
+        // Beside the notes, nobody stays selected.
+        let _ = app.update(Message::Show(View::Notes));
+        let _ = app.update(Message::OpenProfile(person(1), widget::Id::new("row")));
+        assert_eq!(app.home.selected, None);
+    }
+
+    #[tokio::test]
+    async fn signing_out_forgets_who_is_followed() {
+        let mut app = signed_in();
+        follow(&mut app, 1, &[person(1)]).await;
+        assert_eq!(app.reading.follows.nobody(), None);
+        app.reading.reset(None);
+        assert!(app.reading.follows.listing.everyone().is_empty());
+        follow(&mut app, 2, &[person(1)]).await;
+        assert!(app.reading.follows.listing.everyone().is_empty());
+    }
+
+    /// With no relay to ask, every request finishes at once without an answer.
+    #[tokio::test]
+    async fn people_nobody_can_say_anything_about_are_not_asked_about_forever() {
+        let (mut updates, reader) = people::tests::reader().await;
+        let mut app = with_notes(vec![note(1, &format!("nostr:{}", person(1).npub()))]).await;
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, Update::Started(reader)));
+        let mut finished = 0;
+        let quiet = Duration::from_millis(500);
+        while let Ok(Some(update)) = tokio::time::timeout(quiet, updates.next()).await {
+            finished += usize::from(matches!(update, Update::Finished(_)));
+            assert!(finished < 50, "it never stops asking");
+            let _ = app.update(Message::Reading(sign_in, update));
+        }
+        assert!(app.reading.unavailable.is_some());
     }
 
     fn relay_list(app: &App) -> Vec<&str> {
