@@ -18,16 +18,26 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nostr::prelude::{Keys, PublicKey, Url};
+use futures::StreamExt;
+use nostr::nips::nip46::NostrConnectRequest as SignerRequest;
+use nostr::nips::nip46::{NostrConnectEventBuilder, NostrConnectMessage};
+use nostr::prelude::{Event, Filter, FinalizeEvent, Keys, Kind, PublicKey, RelayUrl, Url, nip44};
 use nostr_connect::prelude::{
     AsyncGetPublicKey, AuthUrlHandler, ErrorKind, NostrConnect, NostrConnectUri,
 };
+use nostr_sdk::client::Client;
+use nostr_sdk::relay::{Relay, RelayNotification, RelayOptions, RelayStatus};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::session::Session;
 use crate::sign_in_relays::SignInRelays;
 
 /// How long to wait for the signer. Long enough to approve on a phone.
 pub const SIGNER_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// How long a signer has to answer [`RemoteSigner::check`]. Nobody has to approve anything.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// NIP-46 permissions requested in a `nostrconnect://` URI. Nodyn only reads for now, so
 /// it asks for nothing beyond the public key. Add `sign_event:<kind>` here with the first
@@ -127,6 +137,19 @@ pub fn parse_bunker_uri(input: &str) -> Result<NostrConnectUri, SignInError> {
     }
 }
 
+/// What [`RemoteSigner::check`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// The signer replied, even if only to refuse.
+    Answered,
+    /// It did not reply in time. A signer may ignore this kind of request, so this alone does
+    /// not mean that it is offline.
+    Silent {
+        /// Whether Nodyn is still connected to any of the signer's relays.
+        relay_connected: bool,
+    },
+}
+
 /// A connected remote signer.
 #[derive(Clone)]
 pub struct RemoteSigner {
@@ -144,11 +167,108 @@ impl RemoteSigner {
         crate::profile::PersonKey::from_nostr(self.public_key)
     }
 
+    /// Asks the signer for a sign of life (NIP-46 `ping`), on its own relays.
+    ///
+    /// [`NostrConnect`] cannot tell: it remembers the public key instead of asking again, and
+    /// its relays stay connected when the signer goes away.
+    pub async fn check(&self) -> Check {
+        self.check_within(CHECK_TIMEOUT).await
+    }
+
+    async fn check_within(&self, limit: Duration) -> Check {
+        if timeout(limit, self.ping()).await == Ok(true) {
+            return Check::Answered;
+        }
+        let relays = self.inner.status().await;
+        Check::Silent {
+            relay_connected: relays.values().any(|r| *r == RelayStatus::Connected),
+        }
+    }
+
+    /// Sends one `ping` to every relay the signer uses, on connections of its own that close
+    /// when this ends or is dropped. True once the signer replies, false if no relay is left to
+    /// hear from.
+    async fn ping(&self) -> bool {
+        let Ok(NostrConnectUri::Bunker {
+            remote_signer_public_key: signer,
+            relays,
+            ..
+        }) = self.inner.bunker_uri().await
+        else {
+            return false;
+        };
+        let keys = self.inner.local_keys();
+        let message = NostrConnectMessage::request(&SignerRequest::Ping);
+        let id = message.id().to_owned();
+        let Ok(ping) = NostrConnectEventBuilder::new(signer, message).finalize(keys) else {
+            return false;
+        };
+
+        let client = Client::default();
+        // One task each, so a relay that is down does not hold up the others. The same event
+        // goes to all of them, so the signer sees one request.
+        let mut waiting = JoinSet::new();
+        for url in relays {
+            if let Some(relay) = connection(&client, &url).await {
+                let (keys, ping, id) = (keys.clone(), ping.clone(), id.clone());
+                waiting.spawn(async move {
+                    ping_on(&relay, &ping, |event| is_reply(event, &keys, signer, &id)).await
+                });
+            }
+        }
+        while let Some(answered) = waiting.join_next().await {
+            if matches!(answered, Ok(Some(()))) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Closes the connection to the signer's relays.
     pub async fn shutdown(self) {
         // Clones share one relay pool, so shutting down a clone closes it.
         NostrConnect::clone(&self.inner).shutdown().await;
     }
+}
+
+/// A connection used once, so it is not opened again if it drops.
+async fn connection(client: &Client, url: &RelayUrl) -> Option<Relay> {
+    let options = RelayOptions::new().reconnect(false);
+    client.add_relay(url).opts(options).await.ok()?;
+    client.relay(url).await.ok()?
+}
+
+/// Sends `ping` to one relay and waits for a reply. `None` if the relay fails first.
+async fn ping_on(relay: &Relay, ping: &Event, is_reply: impl Fn(&Event) -> bool) -> Option<()> {
+    let mut notifications = relay.notifications();
+    relay.try_connect().await.ok()?;
+    // Before asking, so the reply is not missed.
+    let replies = Filter::new()
+        .pubkey(ping.pubkey)
+        .kind(Kind::NostrConnect)
+        .limit(0);
+    relay.subscribe(replies).await.ok()?;
+    relay.send_event(ping).await.ok()?;
+    while let Some(notification) = notifications.next().await {
+        match notification {
+            RelayNotification::Event { event, .. } if is_reply(&event) => return Some(()),
+            RelayNotification::RelayStatus {
+                status: RelayStatus::Disconnected | RelayStatus::Terminated,
+            } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `event` is the signer's reply to the request with this ID. Anyone can send events to
+/// Nodyn's key, so the sender counts.
+fn is_reply(event: &Event, keys: &Keys, signer: PublicKey, id: &str) -> bool {
+    event.pubkey == signer
+        && nip44::decrypt(keys.secret_key(), &signer, &event.content)
+            .ok()
+            .and_then(|text| NostrConnectMessage::from_json(text).ok())
+            .is_some_and(|message| message.is_response() && message.id() == id)
 }
 
 impl fmt::Debug for RemoteSigner {
@@ -319,7 +439,93 @@ impl AuthUrlHandler for AuthUrl {
 
 #[cfg(test)]
 mod tests {
+    use nostr::nips::nip46::{NostrConnectResponse, ResponseResult};
+    use nostr_connect::prelude::{
+        NostrConnectKeys, NostrConnectRemoteSigner, NostrConnectSignerActions,
+    };
+    use nostr_sdk::local_relay::LocalRelay;
+    use tokio::task::JoinHandle;
+
     use super::*;
+
+    /// Approves everything except, if `refuses`, a `ping`.
+    struct Approve {
+        refuses: bool,
+    }
+
+    impl NostrConnectSignerActions for Approve {
+        fn approve(&self, _: &PublicKey, request: &SignerRequest) -> bool {
+            !(self.refuses && matches!(request, SignerRequest::Ping))
+        }
+    }
+
+    const SOON: Duration = Duration::from_secs(2);
+
+    /// A signer that is running on `relays`, and Nodyn's connection to it.
+    async fn connected(relays: Vec<RelayUrl>, refuses: bool) -> (JoinHandle<()>, RemoteSigner) {
+        let keys = NostrConnectKeys::new(Keys::generate(), Keys::generate());
+        let signer = NostrConnectRemoteSigner::new(keys, relays, None, None).unwrap();
+        let uri = signer.bunker_uri();
+        let running = tokio::spawn(async move {
+            let _ = signer.serve(Approve { refuses }).await;
+        });
+        // It has no way to say that it is listening.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let signed_in = connect_bunker(uri, Arc::new(|_| {})).await.unwrap();
+        (running, signed_in.signer)
+    }
+
+    async fn relay() -> (LocalRelay, RelayUrl) {
+        let relay = LocalRelay::new();
+        relay.run().await.unwrap();
+        let url = relay.url().await;
+        (relay, url)
+    }
+
+    #[tokio::test]
+    async fn a_check_tells_whether_the_signer_answers() {
+        for refuses in [false, true] {
+            let (relay, url) = relay().await;
+            let (running, signer) = connected(vec![url], refuses).await;
+            assert_eq!(signer.check_within(SOON).await, Check::Answered);
+            // Again, on a new connection.
+            assert_eq!(signer.check_within(SOON).await, Check::Answered);
+
+            running.abort();
+            let _ = running.await;
+            let silent = |relay_connected| Check::Silent { relay_connected };
+            assert_eq!(signer.check_within(SOON).await, silent(true));
+
+            relay.shutdown();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(signer.check_within(SOON).await, silent(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn one_relay_that_is_down_does_not_matter() {
+        let (_relay, url) = relay().await;
+        let down = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
+        let (_running, signer) = connected(vec![down, url], false).await;
+        // The full time: this signer first waits a few seconds for the relay that is down.
+        assert_eq!(signer.check().await, Check::Answered);
+    }
+
+    #[test]
+    fn only_the_signers_reply_to_this_request_counts() {
+        let (nodyn, signer, other) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let reply = |from: &Keys, id: &str| {
+            let pong = NostrConnectResponse::with_result(ResponseResult::Pong);
+            let message = NostrConnectMessage::response(id, pong);
+            NostrConnectEventBuilder::new(nodyn.public_key(), message)
+                .finalize(from)
+                .unwrap()
+        };
+        let counts = |event: &Event| is_reply(event, &nodyn, signer.public_key(), "1");
+        assert!(counts(&reply(&signer, "1")));
+        assert!(!counts(&reply(&signer, "2")));
+        assert!(!counts(&reply(&other, "1")));
+    }
 
     fn new_request() -> NostrConnectRequest {
         let mut relays = SignInRelays::default();

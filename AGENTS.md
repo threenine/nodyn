@@ -18,10 +18,16 @@ architecture or branch work.
 - `nodyn-core`'s `signer` feature (NIP-46 via `nostr-connect`, keyring via `oo7`) is enabled
   only by the app. The applet must not enable it: it reads the signed-in `npub` from the shared
   account state (`nodyn_core::account`) and never talks to a signer.
+- `RemoteSigner::check` asks the signer for a sign of life (NIP-46 `ping`). The app does this once
+  after connecting, and then only while the Account panel is open, so a phone is not woken for
+  nothing. Some signers may ignore it: count silence as unreachable only if the signer has
+  answered a check before, or none of its relays is connected.
 - `nodyn-core`'s `reader` feature (reading from relays via `nostr-sdk`, and saving events
   via `nostr-sqlite`) is also enabled only by
   the app. The applet must link no Nostr crate: `cargo tree -p nodyn-applet -e normal` should
   show none. The reader needs only the public key, so reading works while the signer is offline.
+- Sign out says everything it could not remove (`delete_session` in `app.rs`) and lets the user try
+  again. Never show a relay's own words, such as why it refused: they are untrusted.
 - Read only from the relays in the user's own relay list (NIP-65, kind 10002). There are no
   default relays. The relays used for sign-in are asked for that list and nothing else, unless
   they are in it. The user chooses the relays for QR code sign-in

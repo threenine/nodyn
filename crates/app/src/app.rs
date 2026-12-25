@@ -15,12 +15,13 @@ use nodyn_core::account::{AccountState, state_config};
 use nodyn_core::notes::Link as WebLink;
 use nodyn_core::profile::PersonKey;
 use nodyn_core::reader::{
-    self, About, Event, Reader, ReaderSettings, RelayState, Request, RequestId, Unavailable, Update,
+    self, About, Connection, Event, Reader, ReaderSettings, RelayState, Request, RequestId,
+    Unavailable, Update,
 };
 use nodyn_core::session::{KeyringStore, Session, SessionStore};
 use nodyn_core::sign_in_relays::SignInRelays;
 use nodyn_core::signer::{
-    self, AuthUrlCallback, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
+    self, AuthUrlCallback, Check, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
 };
 use nodyn_core::store::Accounts;
 
@@ -28,7 +29,7 @@ use crate::followers::Followers;
 use crate::follows::Follows;
 use crate::notes::{NoteNumber, Notes, RowKey, Tab};
 use crate::people::{Filter, Latest, Listing, People, Place};
-use crate::views::{self, Home, Known, Panel, RelayEditor, View};
+use crate::views::{self, Home, Known, Panel, RelayEditor, UserRelays, View};
 use crate::widgets;
 
 /// Launch flags. Later this will carry `--open <id>` from the applet.
@@ -81,6 +82,12 @@ enum Account {
 /// The connection to the signer while signed in.
 pub enum Link {
     Connected(RemoteSigner),
+    /// The signer has stopped answering. Kept, because it may answer again.
+    Silent {
+        signer: RemoteSigner,
+        /// Whether the user has asked to try again and is waiting.
+        retrying: bool,
+    },
     /// Reconnecting from the saved session.
     Reconnecting,
     /// The signer did not answer: reading still works, signing does not.
@@ -98,6 +105,49 @@ impl Link {
             _ => Self::Offline,
         }
     }
+
+    /// The connection, even if the signer has stopped answering.
+    fn signer(&self) -> Option<&RemoteSigner> {
+        match self {
+            Self::Connected(signer) | Self::Silent { signer, .. } => Some(signer),
+            Self::Reconnecting | Self::Offline | Self::Refused => None,
+        }
+    }
+
+    /// The state after a check of this signer.
+    fn checked(signer: RemoteSigner, reachable: bool) -> Self {
+        if reachable {
+            Self::Connected(signer)
+        } else {
+            Self::Silent {
+                signer,
+                retrying: false,
+            }
+        }
+    }
+}
+
+/// Checks of whether the signer still answers, on one connection to it.
+#[derive(Default)]
+struct Checks {
+    /// Aborts the check in progress.
+    running: Option<Handle>,
+    /// Whether it has ever answered one. Signers may ignore them, and then silence says nothing.
+    has_answered: bool,
+}
+
+impl Checks {
+    /// Whether the signer can be reached, given the result of the latest check.
+    fn finished(&mut self, check: Check) -> bool {
+        self.running = None;
+        match check {
+            Check::Answered => {
+                self.has_answered = true;
+                true
+            }
+            Check::Silent { relay_connected } => relay_connected && !self.has_answered,
+        }
+    }
 }
 
 /// Tells the reader for one sign-in from the reader for another, so a late update from
@@ -109,9 +159,7 @@ type SignInNumber = u64;
 struct Reading {
     sign_in: SignInNumber,
     reader: Option<Reader>,
-    // Nothing shows this yet. That starts with the loading and offline states
-    // (threenine/workspace#191).
-    #[allow(dead_code)]
+    /// Why there are no relays, if that is known.
     unavailable: Option<Unavailable>,
     relays: Vec<RelayState>,
     /// Requests for the user's own events that some relay has still to answer. Requests about
@@ -154,14 +202,22 @@ impl Reading {
             Update::Relays(relays) => {
                 // The first time, the requests made at the start are still waiting for these.
                 let changed = !self.relays.is_empty();
+                self.unavailable = None;
                 self.relays = relays;
                 self.followers.unavailable(None);
                 if changed {
                     self.ask_again();
                 }
             }
-            Update::Relay(state) => {
+            Update::Relay(mut state) => {
                 if let Some(relay) = self.relays.iter_mut().find(|r| r.address == state.address) {
+                    // A relay that dropped is retried every few seconds. That is no news until
+                    // it works.
+                    if relay.connection == Connection::Disconnected
+                        && state.connection == Connection::Connecting
+                    {
+                        state.connection = Connection::Disconnected;
+                    }
                     *relay = state;
                 }
             }
@@ -380,9 +436,14 @@ pub enum Message {
     SignInFinished(Attempt, Result<SignedIn, SignInError>),
     Retry,
     Reconnected(Attempt, Result<RemoteSigner, SignInError>),
+    /// Whether the signer from an attempt still answers.
+    Checked(Attempt, Check),
     SignOut,
     /// Holds what could not be deleted, for the user.
     SignedOut(Result<(), String>),
+    /// Tries again to delete what a sign out left behind.
+    DeleteAgain,
+    DismissLeftBehind,
     Reading(SignInNumber, Update),
     DismissError,
     Show(View),
@@ -423,10 +484,13 @@ pub struct App {
     /// Open while the user chooses their sign-in relays.
     relay_editor: Option<RelayEditor>,
     error: Option<String>,
+    /// What the last sign out could not delete, for the user. Only while nobody is signed in.
+    left_behind: Option<String>,
     /// Aborts the sign-in or reconnect in progress.
     pending: Option<Handle>,
     /// The current attempt. Results from any other attempt are stale.
     attempt: Attempt,
+    checks: Checks,
     reading: Reading,
     home: Home,
     /// What opened the panel. Focus returns there when it closes.
@@ -475,8 +539,10 @@ impl cosmic::Application for App {
             sign_in_relays,
             relay_editor,
             error: None,
+            left_behind: None,
             pending: None,
             attempt: 0,
+            checks: Checks::default(),
             reading: Reading::default(),
             home: Home::default(),
             opener: None,
@@ -542,6 +608,8 @@ impl cosmic::Application for App {
                     notes,
                     follows,
                     followers,
+                    relays,
+                    unavailable,
                     ..
                 } = &self.reading;
                 let known = Known {
@@ -549,6 +617,10 @@ impl cosmic::Application for App {
                     notes,
                     follows,
                     followers,
+                    relays: UserRelays {
+                        listed: relays,
+                        unavailable: *unavailable,
+                    },
                 };
                 return views::home(self.home, *user, link, known, self.error.as_deref());
             }
@@ -557,6 +629,9 @@ impl cosmic::Application for App {
         let mut column = widget::Column::new().spacing(16).max_width(480);
         if let Some(error) = &self.error {
             column = column.push(widget::warning(error.as_str()).on_close(Message::DismissError));
+        }
+        if let (Account::SignedOut, Some(what)) = (&self.account, &self.left_behind) {
+            column = column.push(views::left_behind(what));
         }
         column = column.push(content);
 
@@ -629,18 +704,21 @@ impl cosmic::Application for App {
             Message::SignInFinished(attempt, result) => {
                 return self.sign_in_finished(attempt, result);
             }
-            Message::Retry => {
-                if let Account::SignedIn { link, .. } = &mut self.account
-                    && matches!(link, Link::Offline | Link::Refused)
-                {
-                    *link = Link::Reconnecting;
-                    self.error = None;
-                    return self.reconnect(None);
+            Message::Retry => return self.retry(),
+            Message::Reconnected(attempt, result) => return self.reconnected(attempt, result),
+            Message::Checked(attempt, check) => self.checked(attempt, check),
+            Message::SignOut => return self.sign_out(),
+            Message::SignedOut(result) => {
+                self.account = Account::SignedOut;
+                self.left_behind = result.err();
+            }
+            Message::DeleteAgain => {
+                // Never while someone is signing in, or it would delete their session.
+                if matches!(self.account, Account::SignedOut) && self.left_behind.is_some() {
+                    return self.end_session(None);
                 }
             }
-            Message::Reconnected(attempt, result) => return self.reconnected(attempt, result),
-            Message::SignOut => return self.sign_out(),
-            Message::SignedOut(result) => self.signed_out(result),
+            Message::DismissLeftBehind => self.left_behind = None,
             Message::Reading(sign_in, update) => {
                 if let Update::Saved { events, .. } = &update {
                     log_timing(events.len());
@@ -671,6 +749,7 @@ impl cosmic::Application for App {
             Message::OpenAccount => {
                 self.close_profile();
                 self.open_panel(Panel::Account, widgets::account_button());
+                return self.check_signer();
             }
             Message::OpenProfile(person, opener) => {
                 self.open_profile(person, opener);
@@ -716,7 +795,12 @@ impl cosmic::Application for App {
             }
             Message::OpenLink(link) => open_link(link.address()),
             // The time zone may have changed too.
-            Message::Minute => self.reading.notes.changed(),
+            Message::Minute => {
+                self.reading.notes.changed();
+                if self.home.panel == Some(Panel::Account) {
+                    return self.check_signer();
+                }
+            }
             Message::ClosePanel => return self.close_panel(),
         }
         Task::none()
@@ -845,7 +929,9 @@ impl App {
 
     /// Shows the account, starts reading and tells the applet.
     fn signed_in(&mut self, user: PersonKey, link: Link, session: &Session) {
-        publish_account(Some(user.npub()));
+        if let Err(error) = publish_account(Some(user.npub())) {
+            eprintln!("nodyn: could not save the account state: {error}");
+        }
         self.show_home(user, link, session.reader_settings());
     }
 
@@ -863,27 +949,10 @@ impl App {
         // A reconnect error means nothing on the sign-in page.
         self.error = None;
         let signer = match std::mem::replace(&mut self.account, Account::SigningOut) {
-            Account::SignedIn {
-                link: Link::Connected(signer),
-                ..
-            } => Some(signer),
+            Account::SignedIn { link, .. } => link.signer().cloned(),
             _ => None,
         };
         self.end_session(signer)
-    }
-
-    /// Shows the sign-in page, with anything that could not be deleted.
-    fn signed_out(&mut self, result: Result<(), String>) {
-        self.account = Account::SignedOut;
-        if let Err(error) = result {
-            // Keep the reason the session ended, if there is one.
-            let reason = self
-                .error
-                .take()
-                .map(|e| format!("{e} "))
-                .unwrap_or_default();
-            self.error = Some(format!("{reason}{error}"));
-        }
     }
 
     /// Stops reading, then deletes the saved events and the session. The sign-in page shows
@@ -892,13 +961,14 @@ impl App {
         // Ends the subscription, so the reader closes the saved events.
         self.account = Account::SigningOut;
         self.reading.reset(None);
-        publish_account(None);
+        self.left_behind = None;
         let accounts = self.accounts.clone();
         cosmic::task::future(async move {
+            let applet = publish_account(None);
             if let Some(signer) = signer {
                 signer.shutdown().await;
             }
-            Message::SignedOut(delete_session(&accounts, &KeyringStore).await)
+            Message::SignedOut(delete_session(&accounts, &KeyringStore, applet).await)
         })
     }
 
@@ -909,7 +979,9 @@ impl App {
         }
         self.account = Account::SignedOut;
         self.reading.reset(None);
-        publish_account(None);
+        if let Err(error) = publish_account(None) {
+            eprintln!("nodyn: could not clear the account state: {error}");
+        }
     }
 
     fn is_waiting(&self) -> bool {
@@ -924,7 +996,61 @@ impl App {
         if let Some(handle) = self.pending.take() {
             handle.abort();
         }
+        if let Some(handle) = self.checks.running.take() {
+            handle.abort();
+        }
+        self.checks = Checks::default();
         self.attempt += 1;
+    }
+
+    /// Asks the signer whether it is still there, unless a check is already running. The app does
+    /// this once after connecting, and then only while the Account panel is open.
+    fn check_signer(&mut self) -> Task<cosmic::Action<Message>> {
+        let Account::SignedIn { link, .. } = &self.account else {
+            return Task::none();
+        };
+        let Some(signer) = link.signer().filter(|_| self.checks.running.is_none()) else {
+            return Task::none();
+        };
+        let (signer, attempt) = (signer.clone(), self.attempt);
+        let (task, handle) =
+            cosmic::task::future(async move { Message::Checked(attempt, signer.check().await) })
+                .abortable();
+        self.checks.running = Some(handle);
+        task
+    }
+
+    fn checked(&mut self, attempt: Attempt, check: Check) {
+        // From a connection that has been replaced or closed.
+        if attempt != self.attempt {
+            return;
+        }
+        let reachable = self.checks.finished(check);
+        if let Account::SignedIn { link, .. } = &mut self.account
+            && let Some(signer) = link.signer().cloned()
+        {
+            *link = Link::checked(signer, reachable);
+        }
+    }
+
+    /// Tries to reach the signer again: with a check if there is still a connection to its
+    /// relays, or else from the saved session.
+    fn retry(&mut self) -> Task<cosmic::Action<Message>> {
+        let Account::SignedIn { link, .. } = &mut self.account else {
+            return Task::none();
+        };
+        match link {
+            Link::Silent { retrying, .. } => {
+                *retrying = true;
+                self.check_signer()
+            }
+            Link::Offline | Link::Refused => {
+                *link = Link::Reconnecting;
+                self.error = None;
+                self.reconnect(None)
+            }
+            Link::Connected(_) | Link::Reconnecting => Task::none(),
+        }
     }
 
     fn sign_in_finished(
@@ -951,6 +1077,7 @@ impl App {
                 self.error = None;
                 self.bunker_input = Typed::default();
                 self.signed_in(signer.user(), Link::Connected(signer), &session);
+                return self.check_signer();
             }
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -1004,7 +1131,10 @@ impl App {
             return Task::none();
         };
         match result {
-            Ok(signer) => *link = Link::Connected(signer),
+            Ok(signer) => {
+                *link = Link::Connected(signer);
+                return self.check_signer();
+            }
             Err(error) if error.ends_session() => {
                 self.error = Some(error.to_string());
                 return self.end_session(None);
@@ -1030,6 +1160,7 @@ impl App {
             }
         };
         self.error = None;
+        self.left_behind = None;
         self.account = Account::WaitingForBunker;
         self.start(move |attempt| async move {
             let result = sign_in(signer::connect_bunker(uri, open_auth_url()).await).await;
@@ -1068,6 +1199,7 @@ impl App {
         let uri = request.uri();
         let qr = qr_code::Data::new(&uri).ok().map(Box::new);
         self.error = None;
+        self.left_behind = None;
         self.account = Account::WaitingForScan { uri, qr, relays };
         self.start(move |attempt| async move {
             let result = sign_in(request.connect(open_auth_url()).await).await;
@@ -1098,23 +1230,38 @@ async fn sign_in(result: Result<SignedIn, SignInError>) -> Result<SignedIn, Sign
 }
 
 /// Deletes the saved events, then the session. In that order, stopping in between never
-/// leaves saved events with nobody signed in. Tries both, and says what is left.
-async fn delete_session(accounts: &Accounts, store: &impl SessionStore) -> Result<(), String> {
+/// leaves saved events with nobody signed in. Tries both, and says what is left and what that
+/// means. `applet` is whether the applet has been told.
+async fn delete_session(
+    accounts: &Accounts,
+    store: &impl SessionStore,
+    applet: Result<(), String>,
+) -> Result<(), String> {
     let mut left = Vec::new();
     if let Err(error) = accounts.remove_all_except(None).await {
         left.push(format!(
-            "Signed out, but your saved events could not be deleted. {error}"
+            "What Nodyn saved from your relays is still on this computer. {error}"
         ));
     }
     if let Err(error) = store.clear().await {
         left.push(format!(
-            "Signed out, but the saved sign-in could not be deleted. {error}"
+            "Your sign-in is still saved, so Nodyn may sign you in again the next time it \
+             starts. {error}"
+        ));
+    }
+    if let Err(error) = applet {
+        left.push(format!(
+            "The panel applet may still show you as signed in. {error}"
         ));
     }
     if left.is_empty() {
         Ok(())
     } else {
-        Err(left.join(" "))
+        left.insert(
+            0,
+            "You are signed out, but Nodyn could not remove everything.".into(),
+        );
+        Err(left.join("\n\n"))
     }
 }
 
@@ -1182,17 +1329,16 @@ fn open_in_browser(url: &str, what: &str) {
 }
 
 /// Tells the applet who is signed in. Holds the public `npub` only.
-fn publish_account(npub: Option<String>) {
-    let result = state_config().and_then(|config| AccountState { npub }.write_entry(&config));
-    if let Err(error) = result {
-        eprintln!("nodyn: could not save the account state: {error}");
-    }
+fn publish_account(npub: Option<String>) -> Result<(), String> {
+    state_config()
+        .and_then(|config| AccountState { npub }.write_entry(&config))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use cosmic::Application;
-    use nodyn_core::reader::{Connection, RelayAddress, RelayRole};
+    use nodyn_core::reader::{RelayAddress, RelayRole};
     use nodyn_core::session::MemoryStore;
 
     use super::*;
@@ -1261,8 +1407,10 @@ mod tests {
             sign_in_relays: None,
             relay_editor: None,
             error: None,
+            left_behind: None,
             pending: None,
             attempt: 0,
+            checks: Checks::default(),
             reading: Reading::default(),
             home: Home::default(),
             opener: None,
@@ -1695,7 +1843,7 @@ mod tests {
 
         let store = MemoryStore::default();
         drop(updates);
-        assert_eq!(delete_session(&accounts, &store).await, Ok(()));
+        assert_eq!(delete_session(&accounts, &store, Ok(())).await, Ok(()));
         assert_eq!(
             std::fs::read_dir(folder.path().join("accounts"))
                 .unwrap()
@@ -1720,5 +1868,239 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// A relay that dropped is retried every few seconds.
+    #[test]
+    fn a_dropped_relay_stays_dropped_until_it_connects() {
+        let mut reading = Reading::default();
+        let a = |connection| relay("wss://a.example", connection);
+        reading.update(0, Update::Unavailable(Unavailable::NoRelayList));
+        reading.update(0, Update::Relays(vec![a(Connection::Connecting)]));
+        assert_eq!(reading.unavailable, None);
+        for (reported, shown) in [
+            (Connection::Connecting, Connection::Connecting),
+            (Connection::Disconnected, Connection::Disconnected),
+            (Connection::Connecting, Connection::Disconnected),
+            (Connection::Connected, Connection::Connected),
+            (Connection::Connecting, Connection::Connecting),
+        ] {
+            reading.update(0, Update::Relay(a(reported)));
+            assert_eq!(reading.relays[0].connection, shown);
+        }
+    }
+
+    const CONNECTED: Check = Check::Silent {
+        relay_connected: true,
+    };
+    const DROPPED: Check = Check::Silent {
+        relay_connected: false,
+    };
+
+    #[test]
+    fn silence_counts_only_from_a_signer_that_has_answered_before() {
+        let mut checks = Checks::default();
+        assert!(checks.finished(CONNECTED));
+        assert!(!checks.finished(DROPPED));
+        assert!(checks.finished(CONNECTED));
+        assert!(checks.finished(Check::Answered));
+        assert!(!checks.finished(CONNECTED));
+        assert!(!checks.finished(DROPPED));
+        assert!(checks.finished(Check::Answered));
+    }
+
+    /// Signed in, with a signer that runs until the first of these is dropped.
+    async fn with_signer() -> (tokio::task::JoinSet<()>, App) {
+        use nostr::prelude::{Keys, PublicKey};
+        use nostr_connect::prelude::{
+            NostrConnectKeys, NostrConnectRemoteSigner, NostrConnectRequest as SignerRequest,
+            NostrConnectSignerActions,
+        };
+
+        struct Approve;
+        impl NostrConnectSignerActions for Approve {
+            fn approve(&self, _: &PublicKey, _: &SignerRequest) -> bool {
+                true
+            }
+        }
+
+        let relay = nostr_sdk::local_relay::LocalRelay::new();
+        relay.run().await.unwrap();
+        let keys = NostrConnectKeys::new(Keys::generate(), Keys::generate());
+        let url = relay.url().await;
+        let signer = NostrConnectRemoteSigner::new(keys, [url], None, None).unwrap();
+        let uri = signer.bunker_uri();
+        let mut running = tokio::task::JoinSet::new();
+        running.spawn(async move {
+            // Kept running with the signer.
+            let _relay = relay;
+            let _ = signer.serve(Approve).await;
+        });
+        // It has no way to say that it is listening.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let session = signer::connect_bunker(uri, open_auth_url()).await.unwrap();
+        let mut app = signed_in();
+        app.show_home(user(), Link::Connected(session.signer), None);
+        (running, app)
+    }
+
+    fn link(app: &App) -> &Link {
+        match &app.account {
+            Account::SignedIn { link, .. } => link,
+            _ => panic!("nobody is signed in"),
+        }
+    }
+
+    /// The message that a task ends with.
+    async fn result(task: Task<cosmic::Action<Message>>) -> Message {
+        use cosmic::iced::runtime::{Action, task::into_stream};
+        match into_stream(task).unwrap().next().await {
+            Some(Action::Output(cosmic::Action::App(message))) => message,
+            _ => panic!("the task ended without a message"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_signer_is_checked_only_while_the_account_panel_is_open() {
+        let (_signer, mut app) = with_signer().await;
+        assert_eq!(app.update(Message::Minute).units(), 0);
+        let check = app.update(Message::OpenAccount);
+        assert_eq!(check.units(), 1);
+        // One at a time.
+        assert_eq!(app.update(Message::Minute).units(), 0);
+        let message = result(check).await;
+        assert!(matches!(message, Message::Checked(_, Check::Answered)));
+        let _ = app.update(message);
+        assert!(matches!(link(&app), Link::Connected(_)));
+        assert_eq!(app.update(Message::Minute).units(), 1);
+
+        let _ = app.update(Message::Checked(app.attempt, Check::Answered));
+        let _ = app.update(Message::ClosePanel);
+        assert_eq!(app.update(Message::Minute).units(), 0);
+        // There is nothing to check without a connection.
+        app.show_home(user(), Link::Offline, None);
+        assert_eq!(app.update(Message::OpenAccount).units(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_signer_status_changes_both_ways() {
+        let (_signer, mut app) = with_signer().await;
+        let relays = vec![relay("wss://a.example", Connection::Connected)];
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, Update::Relays(relays.clone())));
+        for check in [Check::Answered, CONNECTED] {
+            let _ = app.update(Message::Checked(app.attempt, check));
+        }
+        assert!(matches!(
+            link(&app),
+            Link::Silent {
+                retrying: false,
+                ..
+            }
+        ));
+        // Reading carries on.
+        assert_eq!(
+            (app.reading.sign_in, &app.reading.relays),
+            (sign_in, &relays)
+        );
+
+        let again = app.update(Message::Retry);
+        assert!(matches!(link(&app), Link::Silent { retrying: true, .. }));
+        let _ = app.update(result(again).await);
+        assert!(matches!(link(&app), Link::Connected(_)));
+    }
+
+    #[tokio::test]
+    async fn a_check_of_an_earlier_connection_is_ignored() {
+        let (_signer, mut app) = with_signer().await;
+        let old = app.attempt;
+        let _ = app.update(Message::Checked(old, Check::Answered));
+        app.stop_pending();
+        let _ = app.update(Message::Checked(old, DROPPED));
+        assert!(matches!(link(&app), Link::Connected(_)));
+        assert!(!app.checks.has_answered);
+        // Nor once nobody is signed in.
+        app.account = Account::SignedOut;
+        let _ = app.update(Message::Checked(app.attempt, DROPPED));
+        assert!(matches!(app.account, Account::SignedOut));
+    }
+
+    /// A keyring that cannot be used.
+    struct Locked;
+
+    impl SessionStore for Locked {
+        async fn load(&self) -> Result<Option<Session>, SignInError> {
+            self.clear().await.map(|()| None)
+        }
+
+        async fn save(&self, _: &Session) -> Result<(), SignInError> {
+            self.clear().await
+        }
+
+        async fn clear(&self) -> Result<(), SignInError> {
+            Err(SignInError::Keyring("it is locked".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_out_says_everything_it_left_behind() {
+        const EVENTS: &str = "What Nodyn saved from your relays is still on this computer.";
+        const SESSION: &str = "Nodyn may sign you in again the next time it starts.";
+        const APPLET: &str = "The panel applet may still show you as signed in.";
+        let folder = tempfile::tempdir().unwrap();
+        let good = Accounts::at(folder.path().join("none"));
+        // Not a folder, so it cannot be read.
+        let file = folder.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let bad = Accounts::at(file);
+        let says = |result: Result<(), String>| {
+            let left = result.unwrap_err();
+            assert!(left.starts_with("You are signed out, but"), "{left}");
+            [EVENTS, SESSION, APPLET].map(|text| left.contains(text))
+        };
+        let store = MemoryStore::default();
+        let failed = || Err("no room".to_owned());
+        assert_eq!(
+            says(delete_session(&bad, &store, Ok(())).await),
+            [true, false, false]
+        );
+        assert_eq!(
+            says(delete_session(&good, &Locked, Ok(())).await),
+            [false, true, false]
+        );
+        assert_eq!(
+            says(delete_session(&good, &store, failed()).await),
+            [false, false, true]
+        );
+        assert_eq!(
+            says(delete_session(&bad, &Locked, failed()).await),
+            [true, true, true]
+        );
+    }
+
+    #[test]
+    fn what_was_left_behind_can_be_deleted_until_a_new_sign_in() {
+        let mut app = signed_in();
+        // While signed in, there is nothing to try again.
+        assert_eq!(app.update(Message::DeleteAgain).units(), 0);
+        assert!(matches!(app.account, Account::SignedIn { .. }));
+
+        app.account = Account::SigningOut;
+        let _ = app.update(Message::SignedOut(Err("Left.".into())));
+        assert!(matches!(app.account, Account::SignedOut));
+        assert_eq!(app.left_behind.as_deref(), Some("Left."));
+        // The task is dropped, so nothing real is deleted.
+        assert_eq!(app.update(Message::DeleteAgain).units(), 1);
+        assert!(matches!(app.account, Account::SigningOut));
+        let _ = app.update(Message::SignedOut(Ok(())));
+        assert_eq!(app.left_behind, None);
+        assert_eq!(app.update(Message::DeleteAgain).units(), 0);
+
+        let _ = app.update(Message::SignedOut(Err("Left.".into())));
+        app.sign_in_relays = Some(SignInRelays::suggested());
+        let _ = app.update(Message::ShowQrCode);
+        assert_eq!(app.left_behind, None);
+        assert_eq!(app.update(Message::DeleteAgain).units(), 0);
+        assert!(matches!(app.account, Account::WaitingForScan { .. }));
     }
 }

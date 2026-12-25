@@ -32,6 +32,10 @@ features = [
 
 [dev-dependencies]
 iced_test.workspace = true
+# A signer and a relay to test against. The versions `nodyn-core` uses.
+nostr = "0.45.10"
+nostr-connect = "=0.45.4"
+nostr-sdk = { version = "=0.45.7", features = ["local-relay"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
 

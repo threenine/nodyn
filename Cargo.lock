@@ -3928,6 +3928,9 @@ dependencies = [
  "jiff 1.1.0",
  "libcosmic",
  "nodyn-core",
+ "nostr",
+ "nostr-connect",
+ "nostr-sdk",
  "tempfile",
  "tokio",
 ]
