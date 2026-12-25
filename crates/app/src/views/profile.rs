@@ -2,9 +2,10 @@
 
 use cosmic::prelude::*;
 use cosmic::widget;
-use jiff::{Timestamp, ZonedDateTime};
+use jiff::ZonedDateTime;
 
 use crate::app::Message;
+use crate::notes::zoned;
 use crate::people::Latest;
 use crate::theme;
 use crate::widgets::{Person, long_text, profile_header};
@@ -40,13 +41,9 @@ pub fn profile<'a>(person: Person<'a>, copied: bool, latest: Latest<'a>) -> Elem
 
 /// A Unix time in words, in the time zone of `now`. Empty if it is outside the calendar.
 fn when(time: u64, now: &ZonedDateTime) -> String {
-    let Some(time) = i64::try_from(time)
-        .ok()
-        .and_then(|time| Timestamp::from_second(time).ok())
-    else {
+    let Some(time) = zoned(time, now.time_zone()) else {
         return String::new();
     };
-    let time = time.to_zoned_datetime(now.time_zone().clone());
     if time.date() == now.date() {
         time.strftime("Today, %H:%M").to_string()
     } else if now.date().yesterday().is_ok_and(|date| date == time.date()) {

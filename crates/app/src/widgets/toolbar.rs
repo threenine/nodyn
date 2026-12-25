@@ -23,10 +23,15 @@ pub fn account_button() -> Id {
     Id::new("toolbar-account")
 }
 
+/// How wide the toolbar is, by whether there is a right column.
+pub fn toolbar_width(wide: bool) -> f32 {
+    if wide { 88.0 } else { 76.0 }
+}
+
 /// `height` is the space available. The items scroll if they need more.
 pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Element<'a, Message> {
     // Less at the sides when narrow, or the focus ring touches the longest labels.
-    let (width, sides) = if wide { (88.0, PADDING) } else { (76.0, 4.0) };
+    let sides = if wide { PADDING } else { 4.0 };
     let view = |view: View, id, svg| {
         // A profile opens from the view, which is still where the user is.
         let current = home.panel != Some(Panel::Account) && home.view == view;
@@ -69,7 +74,7 @@ pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Elem
             Message::OpenAccount,
         ));
     widget::container(card(widget::scrollable(items).height(Length::Fill)))
-        .width(width)
+        .width(toolbar_width(wide))
         .into()
 }
 

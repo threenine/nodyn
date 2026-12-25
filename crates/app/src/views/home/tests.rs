@@ -1,19 +1,18 @@
 //! Lays the window out and uses it, without a display.
 
-use cosmic::iced::core::renderer::Headless;
-use cosmic::iced::core::widget::operation::{Operation, Outcome, focusable};
-use cosmic::iced::core::{Settings, clipboard, keyboard::key::Named};
-use cosmic::iced::{Rectangle, Size, event::Event, futures::executor::block_on, mouse};
+use cosmic::iced::core::keyboard::key::Named;
+use cosmic::iced::core::widget::operation::focusable;
+use cosmic::iced::{Rectangle, Size, event::Event, mouse};
 use cosmic::widget::Id;
-use iced_test::runtime::{UserInterface, user_interface::Cache};
 use iced_test::selector;
-use iced_test::simulator::{Simulator, click, tap_key};
+use iced_test::simulator::{Simulator, click};
 
 use nodyn_core::profile::Profile;
 
 use super::*;
 use crate::people::tests::with_open;
 use crate::widgets;
+use crate::widgets::testing::{Screen, label, settings};
 
 /// The smallest window, less libcosmic's header, borders and padding.
 const SMALLEST: Size = Size::new(344.0, 390.0);
@@ -41,29 +40,26 @@ fn nobody() -> &'static People {
     Box::leak(Box::default())
 }
 
-fn settings() -> Settings {
-    Settings {
-        fonts: theme::FONTS.map(Into::into).to_vec(),
-        default_font: cosmic::iced::Font::with_name(theme::FONT_FAMILY),
-        ..Settings::default()
-    }
+/// No notes have been found.
+fn no_notes() -> &'static Notes {
+    Box::leak(Box::default())
 }
 
 fn ui(size: Size, state: Home, error: Option<&'static str>) -> Ui<'static> {
     Simulator::with_size(
         settings(),
         size,
-        home(state, user(), &Link::Refused, nobody(), error),
+        home(state, user(), &Link::Refused, nobody(), no_notes(), error),
     )
 }
 
 fn shows(ui: &mut Ui<'_>, text: &str) -> bool {
-    ui.find(text).is_ok()
+    ui.find(label(text)).is_ok()
 }
 
 /// Where some text is. Fails if part of it is outside the window.
 fn in_window(ui: &mut Ui<'_>, size: Size, text: &str) -> Rectangle {
-    let bounds = ui.find(text).unwrap().bounds();
+    let bounds = ui.find(label(text)).unwrap().bounds();
     let window = Rectangle::with_size(size);
     assert!(bounds.is_within(&window), "{text} is cut off: {bounds:?}");
     bounds
@@ -90,7 +86,7 @@ fn an_open_panel_replaces_the_right_column_or_the_main_area() {
 
     let mut narrow = ui(Size::new(883.0, 700.0), ACCOUNT_OPEN, None);
     assert!(!shows(&mut narrow, heading) && shows(&mut narrow, "Sign out"));
-    narrow.click("Close").unwrap();
+    narrow.click(label("Close")).unwrap();
     let messages: Vec<_> = narrow.into_messages().collect();
     assert!(
         matches!(messages[..], [Message::ClosePanel]),
@@ -179,7 +175,7 @@ async fn profiles_fit_the_smallest_window() {
                 panel: Some(panel),
                 ..Home::default()
             };
-            let view = home(state, person, &Link::Offline, &known, None);
+            let view = home(state, person, &Link::Offline, &known, no_notes(), None);
             let mut ui: Ui<'_> = Simulator::with_size(settings(), size, view);
             let shown = Person {
                 key: person,
@@ -194,7 +190,7 @@ async fn profiles_fit_the_smallest_window() {
             assert!(name.x + name.width <= size.width - 24.0, "{what}: {name:?}");
             for text in ["Copy", "Close", &person.short_npub()] {
                 // A long description pushes these down, and the panel scrolls.
-                let bounds = ui.find(text).unwrap().bounds();
+                let bounds = ui.find(label(text)).unwrap().bounds();
                 assert!(
                     bounds.x + bounds.width <= size.width - 24.0,
                     "{what}: {text}"
@@ -202,7 +198,7 @@ async fn profiles_fit_the_smallest_window() {
                 assert!(bounds.height < 31.0, "{what}: {text} wraps");
             }
             if let Some(about) = shown.profile.and_then(Profile::about) {
-                let about = ui.find(about).unwrap().bounds();
+                let about = ui.find(label(about)).unwrap().bounds();
                 assert!(about.x + about.width <= size.width - 24.0, "{what}");
             }
         }
@@ -222,7 +218,7 @@ async fn a_profile_shows_who_it_is_and_their_latest_note() {
         copied: false,
     };
     let show = |state| {
-        let view = home(state, user(), &Link::Offline, &known, None);
+        let view = home(state, user(), &Link::Offline, &known, no_notes(), None);
         Simulator::<Message, cosmic::Theme, cosmic::Renderer>::with_size(settings(), size, view)
     };
     let mut ui = show(state);
@@ -235,7 +231,7 @@ async fn a_profile_shows_who_it_is_and_their_latest_note() {
         in_window(&mut ui, size, text);
     }
     assert!(!shows(&mut ui, "Sign out") && !shows(&mut ui, "Copied"));
-    ui.click("Copy").unwrap();
+    ui.click(label("Copy")).unwrap();
     let messages: Vec<_> = ui.into_messages().collect();
     assert!(
         matches!(messages[..], [Message::CopyNpub(copied)] if copied == person),
@@ -277,7 +273,7 @@ fn a_person_row_says_which_row_opened_the_profile() {
 fn a_very_short_window_scrolls_to_account() {
     let size = Size::new(SMALLEST.width, 200.0);
     let mut ui = ui(size, Home::default(), None);
-    assert!(ui.find("Account").unwrap().bounds().y > size.height);
+    assert!(ui.find(label("Account")).unwrap().bounds().y > size.height);
     // Near the bottom of the toolbar.
     ui.point_at((40.0, 170.0));
     ui.simulate([Event::Mouse(mouse::Event::WheelScrolled {
@@ -316,100 +312,17 @@ fn toolbar_items_work_by_click() {
     }
 }
 
-/// The window with keyboard focus, which `Simulator` cannot move.
-struct Keyboard {
-    renderer: cosmic::Renderer,
-    cache: Cache,
-}
-
-impl Keyboard {
-    fn new() -> Self {
-        let Settings {
-            default_font,
-            default_text_size,
-            ..
-        } = settings();
-        let renderer = block_on(<cosmic::Renderer as Headless>::new(
-            default_font,
-            default_text_size,
-            None,
-        ));
-        Self {
-            renderer: renderer.unwrap(),
-            cache: Cache::default(),
-        }
-    }
-
-    fn with<T>(
-        &mut self,
-        size: Size,
-        state: Home,
-        use_it: impl FnOnce(
-            &mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>,
-            &mut cosmic::Renderer,
-        ) -> T,
-    ) -> T {
-        let view = home(state, user(), &Link::Offline, nobody(), None);
-        let cache = std::mem::take(&mut self.cache);
-        let mut ui = UserInterface::build(view, size, cache, &mut self.renderer);
-        let result = use_it(&mut ui, &mut self.renderer);
-        self.cache = ui.into_cache();
-        result
-    }
-
-    /// Runs an operation, and any that follow from it, as the app would.
-    fn operate(&mut self, size: Size, state: Home, operation: impl Operation<()> + 'static) {
-        self.with(size, state, |ui, renderer| {
-            let mut next: Option<Box<dyn Operation<()>>> = Some(Box::new(operation));
-            while let Some(mut operation) = next.take() {
-                ui.operate(renderer, operation.as_mut());
-                if let Outcome::Chain(chained) = operation.finish() {
-                    next = Some(chained);
-                }
-            }
-        });
-    }
-
-    /// What Tab does.
-    fn tab(&mut self, size: Size, state: Home) {
-        self.operate(size, state, focusable::focus_next());
-    }
-
-    fn enter(&mut self, size: Size, state: Home) -> Vec<Message> {
-        self.with(size, state, |ui, renderer| {
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &tap_key(Named::Enter, None).collect::<Vec<_>>(),
-                mouse::Cursor::Unavailable,
-                renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            messages
-        })
-    }
-
-    fn focused(&mut self, size: Size, state: Home) -> Option<Id> {
-        self.with(size, state, |ui, renderer| {
-            let mut find = selector::Selector::find(selector::is_focused());
-            ui.operate(
-                renderer,
-                &mut cosmic::iced::core::widget::operation::black_box(&mut find),
-            );
-            match find.finish() {
-                Outcome::Some(Some(selector::Target::Focusable { id, .. })) => id,
-                _ => None,
-            }
-        })
-    }
+fn keyboard_view(state: Home) -> Element<'static, Message> {
+    home(state, user(), &Link::Offline, nobody(), no_notes(), None)
 }
 
 #[test]
 fn toolbar_items_work_by_tab_and_enter() {
-    let mut keyboard = Keyboard::new();
+    let mut screen = Screen::new(SMALLEST);
+    let view = || keyboard_view(Home::default());
     for label in LABELS {
-        keyboard.tab(SMALLEST, Home::default());
-        let messages = keyboard.enter(SMALLEST, Home::default());
+        screen.operate(view(), focusable::focus_next());
+        let messages = screen.key(view(), Named::Enter);
         assert!(
             matches!(&messages[..], [message] if is_message_for(label, message)),
             "{label}: {messages:?}"
@@ -420,20 +333,20 @@ fn toolbar_items_work_by_tab_and_enter() {
 #[test]
 fn focus_survives_a_resize_and_a_panel_closing() {
     let account = widgets::account_button();
-    let mut keyboard = Keyboard::new();
     let (narrow, wide) = (SMALLEST, Size::new(1264.0, 700.0));
-
-    keyboard.operate(narrow, ACCOUNT_OPEN, focusable::focus(account.clone()));
+    let mut screen = Screen::new(narrow);
+    screen.operate(
+        keyboard_view(ACCOUNT_OPEN),
+        focusable::focus(account.clone()),
+    );
     for (size, state) in [
         (narrow, Home::default()),
         (wide, Home::default()),
         (wide, ACCOUNT_OPEN),
         (narrow, ACCOUNT_OPEN),
     ] {
-        assert_eq!(
-            keyboard.focused(size, state).as_ref(),
-            Some(&account),
-            "{size:?}"
-        );
+        screen.size = size;
+        let focused = screen.focused(keyboard_view(state)).map(|(id, _)| id);
+        assert_eq!(focused.as_ref(), Some(&account), "{size:?}");
     }
 }

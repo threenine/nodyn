@@ -121,10 +121,24 @@ pub fn long_text(text: &str) -> Element<'_, Message> {
 }
 
 /// Cuts text to one line, ending with "…" if it does not fit.
-fn one_line(text: widget::Text<'_, cosmic::Theme>) -> widget::Text<'_, cosmic::Theme> {
+pub fn one_line(text: widget::Text<'_, cosmic::Theme>) -> widget::Text<'_, cosmic::Theme> {
     text.width(Length::Fill)
         .wrapping(Wrapping::WordOrGlyph)
         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+}
+
+/// A button that supports what is beside it, with no colour of its own.
+pub fn quiet_button(
+    text: widget::Text<'_, cosmic::Theme>,
+    id: Id,
+    on_press: Message,
+) -> Element<'_, Message> {
+    button::custom(text)
+        .id(id)
+        .padding([8, 8])
+        .class(row_class())
+        .on_press(on_press)
+        .into()
 }
 
 fn row_class() -> cosmic::theme::Button {

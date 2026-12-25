@@ -1006,3 +1006,39 @@ async fn later_events_are_dropped_even_if_a_relay_sends_them() {
     let answer = finish(&mut updates, id).await;
     assert_eq!(answer.events, [Event::from_nostr(past)]);
 }
+
+#[tokio::test]
+async fn saved_events_can_be_asked_for_without_contacting_a_relay() {
+    let keys = Keys::generate();
+    let notes: Vec<_> = (1..=3)
+        .map(|time| at(&keys, Kind::TextNote, time, "Saved"))
+        .collect();
+    let relay = TestRelay::start(Script::Answer(notes)).await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "")]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let accounts = Accounts::at(folder.path());
+
+    let (mut updates, reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+    let id = reader.request(own(&[1])).unwrap();
+    assert_eq!(finish(&mut updates, id).await.events.len(), 3);
+    let asked = relay.filters().len();
+    let check = |answer: Answer| {
+        let saved: Vec<_> = answer.saved.unwrap().iter().map(|e| e.created_at).collect();
+        assert_eq!(saved, [3, 2, 1]);
+        assert!(answer.events.is_empty() && answer.relays.is_empty());
+    };
+    let id = reader.request_saved(vec![1]).unwrap();
+    check(finish(&mut updates, id).await);
+    assert_eq!(relay.filters().len(), asked);
+    drop(updates);
+
+    // Asked before the relay list has been looked for, and finished without it.
+    let slow = TestRelay::start(Script::NoHandshake).await;
+    std::fs::remove_dir_all(folder.path()).unwrap();
+    let (mut updates, reader) = start_with(&keys, &[&slow.url], &accounts).await;
+    let id = reader.request_saved(vec![1]).unwrap();
+    let started = Instant::now();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(Vec::new()));
+    assert!(started.elapsed() < TIMEOUTS.connect);
+}

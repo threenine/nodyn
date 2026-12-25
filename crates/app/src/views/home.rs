@@ -7,16 +7,20 @@ use cosmic::widget;
 
 use nodyn_core::profile::PersonKey;
 
-use super::{account, profile};
+use super::{account, notes, profile};
 use crate::app::{Link, Message};
+use crate::notes::Notes;
 use crate::people::People;
 use crate::theme;
-use crate::widgets::{Person, card, panel, toolbar};
+use crate::widgets::{Person, card, panel, toolbar, toolbar_width};
 
 /// The narrowest content with a right column: a 900px window, less the 16px libcosmic
 /// takes for its borders and padding.
 const WIDE: f32 = 884.0;
 const GAP: f32 = 12.0;
+/// How the space is shared between the main area and the right column.
+const MAIN: u16 = 123;
+const RIGHT: u16 = 100;
 /// Below the cards. Matches what libcosmic leaves at the sides.
 const BOTTOM: f32 = 8.0;
 
@@ -39,17 +43,17 @@ impl View {
         }
     }
 
-    fn heading(self) -> &'static str {
+    pub(super) fn heading(self) -> &'static str {
         match self {
             Self::Notes => "Your notes",
             Self::Following | Self::Followers => self.name(),
         }
     }
 
-    /// Stands in for the content until that is built (threenine/workspace#187 to #189).
+    /// Stands in for the content until that is built (threenine/workspace#188 and #189).
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Notes => "Nodyn cannot show your notes yet.",
+            Self::Notes => "",
             Self::Following => "Nodyn cannot show who you follow yet.",
             Self::Followers => "Nodyn cannot show who follows you yet.",
         }
@@ -79,6 +83,7 @@ pub fn home<'a>(
     user: PersonKey,
     link: &'a Link,
     people: &'a People,
+    notes: &'a Notes,
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
     // Measures the space rather than using libcosmic's window width, which is not adjusted
@@ -90,10 +95,17 @@ pub fn home<'a>(
             .panel
             .map(|panel| open_panel(panel, home.copied, user, link, people));
 
+        let main_width = if wide {
+            (size.width - toolbar_width(wide) - 2.0 * GAP) * f32::from(MAIN)
+                / f32::from(MAIN + RIGHT)
+        } else {
+            size.width - toolbar_width(wide) - GAP
+        };
+        let main_area = || main_area(home.view, notes, people, main_width);
         let (main, right) = match open {
-            Some(panel) if wide => (main_area(home.view), Some(panel)),
+            Some(panel) if wide => (main_area(), Some(panel)),
             Some(panel) => (panel, None),
-            None => (main_area(home.view), wide.then(lists)),
+            None => (main_area(), wide.then(lists)),
         };
         let main = widget::Column::new()
             .spacing(GAP)
@@ -104,8 +116,8 @@ pub fn home<'a>(
             .spacing(GAP)
             .height(height)
             .push(toolbar(home, user, wide, height))
-            .push(widget::container(main).width(Length::FillPortion(123)))
-            .push_maybe(right.map(|r| widget::container(r).width(Length::FillPortion(100))))
+            .push(widget::container(main).width(Length::FillPortion(MAIN)))
+            .push_maybe(right.map(|r| widget::container(r).width(Length::FillPortion(RIGHT))))
             .into()
     })
     .into()
@@ -130,7 +142,15 @@ fn open_panel<'a>(
     self::panel(title, Message::ClosePanel, content)
 }
 
-fn main_area<'a>(view: View) -> Element<'a, Message> {
+fn main_area<'a>(
+    view: View,
+    notes: &'a Notes,
+    people: &'a People,
+    width: f32,
+) -> Element<'a, Message> {
+    if view == View::Notes {
+        return card(self::notes(notes, people, width));
+    }
     card(
         widget::Column::new()
             .spacing(16)

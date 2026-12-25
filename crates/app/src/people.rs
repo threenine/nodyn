@@ -50,8 +50,6 @@ impl People {
     }
 
     /// Tells it who is on screen now. Asks for the profiles of those it has not asked about yet.
-    // Lists of people call this (threenine/workspace#187 to #189).
-    #[allow(dead_code)]
     pub fn show(&mut self, reader: Option<&Reader>, people: Vec<PersonKey>) {
         self.on_screen = people;
         self.ask(reader);

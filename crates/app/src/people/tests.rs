@@ -6,7 +6,7 @@ use nodyn_core::store::Accounts;
 
 use super::*;
 
-type Updates = Pin<Box<dyn Stream<Item = Update>>>;
+pub type Updates = Pin<Box<dyn Stream<Item = Update>>>;
 
 /// A reader that takes requests, with no relay to send them to. It stops when the updates are
 /// dropped.
