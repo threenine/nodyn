@@ -9,10 +9,12 @@ use iced_test::runtime::{UserInterface, user_interface::Cache};
 use iced_test::selector;
 use iced_test::simulator::{Simulator, click, tap_key};
 
+use nodyn_core::profile::Profile;
+
 use super::*;
+use crate::people::tests::with_open;
 use crate::widgets;
 
-const NPUB: &str = "npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m";
 /// The smallest window, less libcosmic's header, borders and padding.
 const SMALLEST: Size = Size::new(344.0, 390.0);
 const LABELS: [&str; 5] = ["Notes", "Following", "Followers", "Refresh", "Account"];
@@ -22,7 +24,22 @@ type Ui<'a> = Simulator<'a, Message, cosmic::Theme, cosmic::Renderer>;
 const ACCOUNT_OPEN: Home = Home {
     view: View::Notes,
     panel: Some(Panel::Account),
+    copied: false,
 };
+
+fn key(byte: u8) -> PersonKey {
+    PersonKey::from_hex(&format!("{byte:02x}").repeat(32)).unwrap()
+}
+
+/// The signed-in user. Nothing else is known about them unless a test says so.
+fn user() -> PersonKey {
+    key(7)
+}
+
+/// Nobody's profile has been found.
+fn nobody() -> &'static People {
+    Box::leak(Box::default())
+}
 
 fn settings() -> Settings {
     Settings {
@@ -33,7 +50,11 @@ fn settings() -> Settings {
 }
 
 fn ui(size: Size, state: Home, error: Option<&'static str>) -> Ui<'static> {
-    Simulator::with_size(settings(), size, home(state, NPUB, &Link::Refused, error))
+    Simulator::with_size(
+        settings(),
+        size,
+        home(state, user(), &Link::Refused, nobody(), error),
+    )
 }
 
 fn shows(ui: &mut Ui<'_>, text: &str) -> bool {
@@ -98,6 +119,7 @@ fn toolbar_labels_fit_the_smallest_window() {
         let state = Home {
             view: current,
             panel: (label == "Account").then_some(Panel::Account),
+            copied: false,
         };
         let bounds = in_window(&mut ui(SMALLEST, state, None), SMALLEST, label);
 
@@ -122,6 +144,133 @@ fn account_controls_fit_the_narrowest_window() {
         let bounds = in_window(&mut ui, size, text);
         assert!(bounds.height < 30.0, "{text} wraps");
     }
+}
+
+/// Everything that could be too wide, in one profile.
+fn awkward() -> [(&'static str, String); 4] {
+    let wide = "W".repeat(3000);
+    let profile = |name: &str, about: &str| {
+        format!(r#"{{"display_name":"{name}","nip05":"{name}@example.org","about":"{about}"}}"#)
+    };
+    [
+        ("long", profile(&wide, &wide)),
+        (
+            "right to left",
+            profile("عربي مرحبا بكم في هذا المكان الجميل جدا", "مرحبا"),
+        ),
+        (
+            "many marks",
+            profile(&format!("Z{}", "\\u0301".repeat(90)), "日本語の名前"),
+        ),
+        ("missing", String::new()),
+    ]
+}
+
+#[tokio::test]
+async fn profiles_fit_the_smallest_window() {
+    let person = key(9);
+    let size = Size::new(SMALLEST.width, 900.0);
+    for (what, profile) in awkward() {
+        let long_note = "W".repeat(200);
+        let known = with_open(person, &profile, Some((1, &long_note))).await;
+        for panel in [Panel::Profile(person), Panel::Account] {
+            // The user's own profile is the awkward one in the Account panel.
+            let state = Home {
+                panel: Some(panel),
+                ..Home::default()
+            };
+            let view = home(state, person, &Link::Offline, &known, None);
+            let mut ui: Ui<'_> = Simulator::with_size(settings(), size, view);
+            let shown = Person {
+                key: person,
+                profile: known.profile(person),
+                own: true,
+            };
+            let name = in_window(&mut ui, size, &shown.name());
+            // One line of `title4`.
+            assert!(name.height < 31.0, "{what}: {name:?}");
+            // Clear of the 72px avatar, and inside the panel.
+            assert!(name.x > 180.0, "{what}: {name:?}");
+            assert!(name.x + name.width <= size.width - 24.0, "{what}: {name:?}");
+            for text in ["Copy", "Close", &person.short_npub()] {
+                // A long description pushes these down, and the panel scrolls.
+                let bounds = ui.find(text).unwrap().bounds();
+                assert!(
+                    bounds.x + bounds.width <= size.width - 24.0,
+                    "{what}: {text}"
+                );
+                assert!(bounds.height < 31.0, "{what}: {text} wraps");
+            }
+            if let Some(about) = shown.profile.and_then(Profile::about) {
+                let about = ui.find(about).unwrap().bounds();
+                assert!(about.x + about.width <= size.width - 24.0, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_profile_shows_who_it_is_and_their_latest_note() {
+    let size = Size::new(1264.0, 700.0);
+    let person = key(9);
+    let profile = r#"{"name":"nerys","display_name":"Nerys Pugh","nip05":"nerys@example.org",
+        "about":"Type designer.","picture":"https://example.org/nerys.png"}"#;
+    let known = with_open(person, profile, Some((1, "It is nearly a g."))).await;
+    let state = Home {
+        view: View::Following,
+        panel: Some(Panel::Profile(person)),
+        copied: false,
+    };
+    let show = |state| {
+        let view = home(state, user(), &Link::Offline, &known, None);
+        Simulator::<Message, cosmic::Theme, cosmic::Renderer>::with_size(settings(), size, view)
+    };
+    let mut ui = show(state);
+    for text in [
+        "Nerys Pugh",
+        "nerys@example.org",
+        "Type designer.",
+        "It is nearly a g.",
+    ] {
+        in_window(&mut ui, size, text);
+    }
+    assert!(!shows(&mut ui, "Sign out") && !shows(&mut ui, "Copied"));
+    ui.click("Copy").unwrap();
+    let messages: Vec<_> = ui.into_messages().collect();
+    assert!(
+        matches!(messages[..], [Message::CopyNpub(copied)] if copied == person),
+        "{messages:?}"
+    );
+    let mut copied = show(Home {
+        copied: true,
+        ..state
+    });
+    assert!(shows(&mut copied, "Copied") && !shows(&mut copied, "Copy"));
+}
+
+#[test]
+fn a_person_row_says_which_row_opened_the_profile() {
+    let id = Id::new("row-9");
+    let person = Person {
+        key: key(9),
+        profile: None,
+        own: false,
+    };
+    let size = Size::new(300.0, 60.0);
+    let long = "W".repeat(100);
+    let row = widgets::person_row(person, id.clone(), &long, Some("Follows you"));
+    let mut ui: Ui<'_> = Simulator::with_size(settings(), size, row);
+    let label = in_window(&mut ui, size, "Follows you");
+    let line = in_window(&mut ui, size, &long);
+    assert!(line.height < 22.0 && line.x + line.width <= label.x);
+    // What focus returns to.
+    assert!(ui.find(selector::id(id.clone())).is_ok());
+    ui.click(key(9).short_npub().as_str()).unwrap();
+    let messages: Vec<_> = ui.into_messages().collect();
+    assert!(
+        matches!(&messages[..], [Message::OpenProfile(opened, row)] if *opened == key(9) && *row == id),
+        "{messages:?}"
+    );
 }
 
 #[test]
@@ -200,7 +349,7 @@ impl Keyboard {
             &mut cosmic::Renderer,
         ) -> T,
     ) -> T {
-        let view = home(state, NPUB, &Link::Offline, None);
+        let view = home(state, user(), &Link::Offline, nobody(), None);
         let cache = std::mem::take(&mut self.cache);
         let mut ui = UserInterface::build(view, size, cache, &mut self.renderer);
         let result = use_it(&mut ui, &mut self.renderer);

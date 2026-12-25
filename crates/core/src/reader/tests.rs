@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::client::{Timeouts, read};
 use super::*;
+use crate::profile::Profile;
 
 /// How long a test waits for something that should happen.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -889,4 +890,119 @@ async fn an_account_can_be_deleted_while_saving_and_used_again() {
         accounts.remove_all_except(None).await.unwrap();
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     }
+}
+
+fn from_people(people: &[&Keys], kinds: &[u16]) -> Request {
+    let key = |keys: &&Keys| PersonKey::from_hex(&keys.public_key().to_hex()).unwrap();
+    Request {
+        kinds: kinds.to_vec(),
+        ..notes(About::FromPeople(people.iter().map(key).collect()))
+    }
+}
+
+#[tokio::test]
+async fn other_people_are_looked_for_on_every_listed_relay_and_no_other() {
+    let user = Keys::generate();
+    let people = [Keys::generate(), Keys::generate(), Keys::generate()];
+    let [first, second, third] = &people;
+    // Loading any of these would be a connection to this address.
+    let elsewhere = TestRelay::start(Script::Answer(vec![])).await;
+    let web = elsewhere.url.replace("ws://", "http://");
+    let content = format!(
+        r#"{{"name":"first","picture":"{web}/a.png","banner":"{web}/b.png","website":"{web}"}}"#
+    );
+    let profiles = [
+        at(first, Kind::Metadata, 30, &content),
+        at(second, Kind::Metadata, 20, "{}"),
+        at(third, Kind::Metadata, 10, "{}"),
+    ];
+    // Where one of them publishes. It must not be used either.
+    let their_list = list(first, &[(&elsewhere.url, "")]);
+    let answers = |events: &[NostrEvent]| Script::Answer(events.to_vec());
+    let read = TestRelay::start(answers(&[profiles[0].clone(), their_list])).await;
+    let write = TestRelay::start(answers(&profiles[1..2])).await;
+    let both = TestRelay::start(answers(&profiles)).await;
+    let sign_in = sign_in_relay(&user, &[(&read, "read"), (&write, "write"), (&both, "")]).await;
+
+    let (mut updates, reader) = start(&user, &[&sign_in.url]).await;
+    let request = from_people(&[first, second, third], &[0]);
+    let id = reader.request(request.clone()).unwrap();
+    let answer = finish(&mut updates, id).await;
+    let mut found = answer.events;
+    found.sort_by_key(|event| std::cmp::Reverse(event.created_at));
+    assert_eq!(found, profiles.clone().map(Event::from_nostr));
+    assert_eq!(answer.relays.len(), 3);
+    let profile = Profile::parse(&found[0].content);
+    assert_eq!(profile.name(), Some("first"));
+
+    // One request to each relay, for all of them.
+    let expected = Filter::new()
+        .authors(people.iter().map(Keys::public_key))
+        .kind(Kind::Metadata)
+        .limit(50);
+    for relay in [&read, &write, &both] {
+        assert_eq!(relay.filters(), std::slice::from_ref(&expected));
+    }
+    assert_eq!(elsewhere.connections(), 0);
+    assert_eq!(sign_in.filters(), []);
+
+    // Saved, so they are there at once next time.
+    let id = reader.request(request).unwrap();
+    let saved = finish(&mut updates, id).await.saved;
+    assert_eq!(saved, Some(profiles.map(Event::from_nostr).to_vec()));
+}
+
+#[tokio::test]
+async fn asking_about_nobody_finds_nothing() {
+    let user = Keys::generate();
+    let own = note(&user, "mine");
+    let relay = TestRelay::start(Script::Answer(vec![own])).await;
+    let sign_in = sign_in_relay(&user, &[(&relay, "")]).await;
+    let (mut updates, reader) = start(&user, &[&sign_in.url]).await;
+    let id = reader.request(notes(About::FromUser)).unwrap();
+    finish(&mut updates, id).await;
+
+    let id = reader.request(from_people(&[], &[1])).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(vec![]));
+    assert!(answer.events.is_empty() && answer.relays.is_empty());
+}
+
+#[tokio::test]
+async fn other_peoples_notes_are_shown_but_not_saved() {
+    let user = Keys::generate();
+    let person = Keys::generate();
+    let events = vec![
+        at(&person, Kind::TextNote, 20, "hello"),
+        at(&person, Kind::EventDeletion, 10, ""),
+    ];
+    let relay = TestRelay::start(Script::Answer(events.clone())).await;
+    let sign_in = sign_in_relay(&user, &[(&relay, "")]).await;
+    let (mut updates, reader) = start(&user, &[&sign_in.url]).await;
+    for _ in 0..2 {
+        let request = from_people(&[&person], &[1, 5]);
+        let id = reader.request(request).unwrap();
+        let answer = finish(&mut updates, id).await;
+        assert_eq!(answer.saved, Some(vec![]));
+        let expected: Vec<_> = events.iter().cloned().map(Event::from_nostr).collect();
+        assert_eq!(answer.events, expected);
+    }
+}
+
+#[tokio::test]
+async fn later_events_are_dropped_even_if_a_relay_sends_them() {
+    let user = Keys::generate();
+    let person = Keys::generate();
+    let past = at(&person, Kind::TextNote, 50, "past");
+    let future = at(&person, Kind::TextNote, 51, "future");
+    let relay = TestRelay::start(Script::Answer(vec![future, past.clone()])).await;
+    let sign_in = sign_in_relay(&user, &[(&relay, "")]).await;
+    let (mut updates, reader) = start(&user, &[&sign_in.url]).await;
+    let request = Request {
+        until: Some(50),
+        ..from_people(&[&person], &[1])
+    };
+    let id = reader.request(request).unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.events, [Event::from_nostr(past)]);
 }

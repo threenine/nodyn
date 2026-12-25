@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nostr::prelude::{Keys, PublicKey, ToBech32, Url};
+use nostr::prelude::{Keys, PublicKey, Url};
 use nostr_connect::prelude::{
     AsyncGetPublicKey, AuthUrlHandler, ErrorKind, NostrConnect, NostrConnectUri,
 };
@@ -137,12 +137,11 @@ pub struct RemoteSigner {
 }
 
 impl RemoteSigner {
-    /// The signed-in user's `npub`.
+    /// The signed-in user.
+    #[cfg(feature = "reader")]
     #[must_use]
-    pub fn npub(&self) -> String {
-        self.public_key
-            .to_bech32()
-            .unwrap_or_else(|_| self.public_key.to_hex())
+    pub fn user(&self) -> crate::profile::PersonKey {
+        crate::profile::PersonKey::from_nostr(self.public_key)
     }
 
     /// Closes the connection to the signer's relays.

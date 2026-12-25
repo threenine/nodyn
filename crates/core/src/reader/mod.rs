@@ -22,6 +22,7 @@ use futures::Stream;
 use nostr::prelude::{Event as NostrEvent, PublicKey, RelayUrl, Tag};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::profile::PersonKey;
 use crate::store::Accounts;
 
 mod client;
@@ -169,12 +170,15 @@ impl Event {
 }
 
 /// Which events a [`Request`] is for. This decides which relays are asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum About {
     /// Events the user wrote, from their write relays.
     FromUser,
     /// Events that tag the user, from their read relays.
     MentioningUser,
+    /// Events these people wrote, from every relay in the user's list, whatever its role.
+    /// Their own relays are never contacted. With no people, there is nothing to find.
+    FromPeople(Vec<PersonKey>),
 }
 
 /// One page of events to fetch.

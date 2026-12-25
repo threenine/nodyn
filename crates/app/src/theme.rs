@@ -39,6 +39,14 @@ const ORANGE_50: u32 = 0x00ff_f7ed;
 const WHITE: u32 = 0x00ff_ffff;
 /// A pure grey, so the neutral scale carries no blue tint.
 const NEUTRAL_500: u32 = 0x0073_7373;
+/// The highlighted dot in an avatar on light grounds.
+const ORANGE_600: u32 = 0x00ea_580c;
+/// Behind an avatar's dots on dark grounds.
+const NEUTRAL_700: u32 = 0x0040_4040;
+/// An avatar's dots on dark grounds.
+const NEUTRAL_300: u32 = 0x00d4_d4d4;
+/// Behind an avatar's dots on light grounds.
+const NEUTRAL_200: u32 = 0x00e5_e5e5;
 /// Secondary text on light grounds.
 const NEUTRAL_600: u32 = 0x0052_5252;
 /// The selected background on light grounds.
@@ -75,6 +83,32 @@ const fn colour_values(is_dark: bool) -> [u32; 3] {
         [GREY_B0, GREY_33, ORANGE_400]
     } else {
         [NEUTRAL_600, NEUTRAL_100, ORANGE_700]
+    }
+}
+
+/// The colours of an avatar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AvatarColours {
+    pub tile: Color,
+    pub dot: Color,
+    pub highlighted: Color,
+}
+
+/// Avatar colours for the theme in use. The user's `own` avatar is black on orange in every
+/// theme, with no highlighted dot, so it stands apart from everyone else's.
+pub fn avatar_colours(theme: &cosmic::Theme, own: bool) -> AvatarColours {
+    let values = if own {
+        [ORANGE_500, NEUTRAL_900, NEUTRAL_900]
+    } else if theme.cosmic().is_dark {
+        [NEUTRAL_700, NEUTRAL_300, ORANGE_500]
+    } else {
+        [NEUTRAL_200, NEUTRAL_500, ORANGE_600]
+    };
+    let [tile, dot, highlighted] = values.map(|hex| rgba(hex).into());
+    AvatarColours {
+        tile,
+        dot,
+        highlighted,
     }
 }
 

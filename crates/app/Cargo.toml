@@ -13,6 +13,8 @@ name = "nodyn"
 path = "src/main.rs"
 
 [dependencies]
+# The version libcosmic uses, so one copy is linked. Shows times in the user's time zone.
+jiff = "1.0"
 nodyn-core = { workspace = true, features = ["reader", "signer"] }
 
 [dependencies.libcosmic]

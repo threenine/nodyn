@@ -26,6 +26,7 @@ use super::{
     About, Connection, Reader, ReaderSettings, RelayAddress, RelayFailure, RelayRole, RelayState,
     Request, RequestId, Unavailable, Update, relay_list,
 };
+use crate::profile::PersonKey;
 use crate::store::Accounts;
 
 /// The most relay lists to accept from one relay. It should only have one.
@@ -107,7 +108,7 @@ async fn run(
             Some((id, request)) = requests.recv() => {
                 let filter = filter(user, &request);
                 recorder.begin(id, filter.clone());
-                source.ask(id, request.about, filter, &recorder);
+                source.ask(id, Asked::from(&request.about), filter, &recorder);
             }
             found = &mut lookup, if looking => {
                 looking = false;
@@ -134,8 +135,8 @@ async fn run(
                         Source::Unavailable
                     }
                 };
-                for (id, about, filter) in waiting {
-                    source.ask(id, about, filter, &recorder);
+                for (id, asked, filter) in waiting {
+                    source.ask(id, asked, filter, &recorder);
                 }
             }
             // The app dropped its last `Reader`. Keep reporting relay state until it stops us.
@@ -144,20 +145,52 @@ async fn run(
     }
 }
 
+/// Which relays a request is for.
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    Write,
+    Read,
+    Every,
+    None,
+}
+
+impl Asked {
+    fn includes(self, role: RelayRole) -> bool {
+        match self {
+            Self::Write => role.writes(),
+            Self::Read => role.reads(),
+            Self::Every => true,
+            Self::None => false,
+        }
+    }
+}
+
+impl From<&About> for Asked {
+    fn from(about: &About) -> Self {
+        match about {
+            About::FromUser => Self::Write,
+            About::MentioningUser => Self::Read,
+            // Relays do not agree on what a request for no authors means.
+            About::FromPeople(people) if people.is_empty() => Self::None,
+            About::FromPeople(_) => Self::Every,
+        }
+    }
+}
+
 /// Where requests go.
 enum Source {
     /// The relay list has not been found yet. Holds the requests waiting for it.
-    Unknown(Vec<(RequestId, About, Filter)>),
+    Unknown(Vec<(RequestId, Asked, Filter)>),
     Relays(Serving),
     /// Only what is saved can be read.
     Unavailable,
 }
 
 impl Source {
-    fn ask(&mut self, id: RequestId, about: About, filter: Filter, recorder: &Recorder) {
+    fn ask(&mut self, id: RequestId, asked: Asked, filter: Filter, recorder: &Recorder) {
         match self {
-            Self::Unknown(waiting) => waiting.push((id, about, filter)),
-            Self::Relays(serving) => serving.ask(id, about, &filter, recorder),
+            Self::Unknown(waiting) => waiting.push((id, asked, filter)),
+            Self::Relays(serving) => serving.ask(id, asked, &filter, recorder),
             Self::Unavailable => recorder.record(Record::Asked { id, relays: 0 }),
         }
     }
@@ -171,7 +204,7 @@ impl Source {
     }
 
     /// Disconnects, and returns the requests that no relay has been asked yet.
-    async fn stop(&mut self) -> Vec<(RequestId, About, Filter)> {
+    async fn stop(&mut self) -> Vec<(RequestId, Asked, Filter)> {
         match std::mem::replace(self, Self::Unavailable) {
             Self::Unknown(waiting) => waiting,
             Self::Relays(mut serving) => {
@@ -286,20 +319,17 @@ impl Serving {
     }
 
     /// Asks every relay with the role this needs.
-    fn ask(&self, id: RequestId, about: About, filter: &Filter, recorder: &Recorder) {
-        let asked: Vec<_> = self
+    fn ask(&self, id: RequestId, asked: Asked, filter: &Filter, recorder: &Recorder) {
+        let relays: Vec<_> = self
             .relays
             .iter()
-            .filter(|(role, _)| match about {
-                About::FromUser => role.writes(),
-                About::MentioningUser => role.reads(),
-            })
+            .filter(|(role, _)| asked.includes(*role))
             .collect();
         recorder.record(Record::Asked {
             id,
-            relays: asked.len(),
+            relays: relays.len(),
         });
-        for (_, jobs) in asked {
+        for (_, jobs) in relays {
             let _ = jobs.send(Job {
                 id,
                 filter: filter.clone(),
@@ -315,9 +345,12 @@ fn filter(user: PublicKey, request: &Request) -> Filter {
     if let Some(until) = request.until {
         filter = filter.until(Timestamp::from_secs(until));
     }
-    match request.about {
+    match &request.about {
         About::FromUser => filter.author(user),
         About::MentioningUser => filter.pubkey(user),
+        About::FromPeople(people) => {
+            filter.authors(people.iter().copied().map(PersonKey::to_nostr))
+        }
     }
 }
 

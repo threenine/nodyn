@@ -23,7 +23,9 @@ reader = [
     "dep:nostr-sdk",
     "dep:nostr-sqlite",
     "dep:rusqlite",
+    "dep:serde_json",
     "dep:tokio",
+    "dep:unicode-normalization",
 ]
 
 [dependencies]
@@ -46,6 +48,8 @@ rusqlite = { version = "0.38", optional = true }
 dirs = { version = "7", optional = true }
 oo7 = { version = "0.7.3", optional = true, default-features = false, features = ["tokio", "native_crypto"] }
 serde_json = { version = "1", optional = true }
+# Tells combining marks from other characters, to clean up names and notes.
+unicode-normalization = { version = "0.1", optional = true }
 tokio = { version = "1", optional = true, features = ["fs", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]

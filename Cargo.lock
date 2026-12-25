@@ -3925,6 +3925,7 @@ name = "nodyn-app"
 version = "0.1.0"
 dependencies = [
  "iced_test",
+ "jiff 1.1.0",
  "libcosmic",
  "nodyn-core",
  "tempfile",
@@ -3959,6 +3960,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "unicode-normalization",
 ]
 
 [[package]]

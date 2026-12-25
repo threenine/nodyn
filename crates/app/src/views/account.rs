@@ -1,22 +1,14 @@
 //! The signed-in user's account.
 
-use cosmic::iced::{Alignment, Length};
+use cosmic::iced::Alignment;
 use cosmic::prelude::*;
 use cosmic::widget;
-use nodyn_core::account::shorten_npub;
 
 use crate::app::{Link, Message};
+use crate::widgets::{Person, profile_header};
 
 /// Who is signed in, whether their signer can be reached, and Sign out.
-pub fn account<'a>(npub: &str, link: &Link) -> Element<'a, Message> {
-    // The whole key is one long word that does not fit the section, so show it
-    // shortened. Copy gives the whole key.
-    let public_key = widget::Row::new()
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .push(widget::text::body(shorten_npub(npub)).width(Length::Fill))
-        .push(widget::button::standard("Copy").on_press(Message::CopyNpub));
-
+pub fn account<'a>(user: Person<'a>, copied: bool, link: &Link) -> Element<'a, Message> {
     let status: Element<'_, Message> = match link {
         Link::Connected(_) => widget::text::body("Connected to your signer.").into(),
         Link::Reconnecting => widget::Row::new()
@@ -51,13 +43,9 @@ pub fn account<'a>(npub: &str, link: &Link) -> Element<'a, Message> {
     };
 
     widget::Column::new()
-        .spacing(16)
-        .push(
-            widget::settings::section()
-                .title("Signed in as")
-                .add(public_key)
-                .add(status),
-        )
+        .spacing(20)
+        .push(profile_header(user, copied))
+        .push(widget::settings::section().title("Signer").add(status))
         .push(widget::button::destructive("Sign out").on_press(Message::SignOut))
         .into()
 }
