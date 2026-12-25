@@ -215,7 +215,10 @@ async fn notes_are_kept_only_while_their_author_is_followed() {
     assert_eq!(database.feed().await, [second, first.clone()]);
     let newer = follow_list(&f.keys, 2, &[&friend]);
     database.save(&newer).await;
-    assert_eq!(all(&mut database).await, [first, own.clone(), newer.clone()]);
+    assert_eq!(
+        all(&mut database).await,
+        [first, own.clone(), newer.clone()]
+    );
 
     // Without a list, nobody is followed.
     let address = format!("3:{}:", f.keys.public_key());

@@ -246,7 +246,8 @@ impl Database {
 
     pub async fn save_checked(&self, of: NotesOf, time: u64) {
         let Some(folder) = &self.folder else { return };
-        if let Err(error) = tokio::fs::write(folder.join(checked_file(of)), time.to_string()).await {
+        if let Err(error) = tokio::fs::write(folder.join(checked_file(of)), time.to_string()).await
+        {
             eprintln!("nodyn: could not save when notes were last looked for: {error}");
         }
     }

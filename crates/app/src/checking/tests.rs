@@ -39,7 +39,12 @@ pub async fn running(relays: &[RelayState], answers: &[Answered]) -> Checking {
     let mut checking = Checking::default();
     let notes = id(&reader);
     checking.start(Some(notes), [Some(id(&reader))]);
-    for (relay, answer) in asked(relays).zip(answers) {
+    for (relay, answer) in checking
+        .asked(relays)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .zip(answers)
+    {
         checking.answered(notes, relay.address.clone(), answer);
     }
     checking
@@ -120,7 +125,7 @@ async fn says_why_nothing_was_found_out() {
         let time = finish(&mut checking, relays, unavailable);
         let outcome = checking.outcome().unwrap();
         assert_eq!((outcome.answered, outcome.problem), (answered, problem));
-        assert_eq!(outcome.relays, asked(relays).count());
+        assert_eq!(outcome.relays, checking.asked(relays).count());
         // Only an answer makes anything more up to date.
         assert_eq!(time, (answered > 0).then_some(outcome.at));
         assert_eq!(checking.last_checked(), time);

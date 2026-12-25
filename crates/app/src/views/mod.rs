@@ -3,6 +3,7 @@
 mod account;
 mod checking;
 mod home;
+mod note;
 mod notes;
 mod people;
 mod profile;

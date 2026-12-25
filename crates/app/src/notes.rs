@@ -5,97 +5,24 @@ use std::collections::HashSet;
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ZonedDateTime};
-use nodyn_core::notes::{self, Part, shorten};
+use nodyn_core::notes::Part;
 use nodyn_core::profile::PersonKey;
 use nodyn_core::reader::{About, Event, Reader, RelayFailure, Request, RequestId};
 
 use crate::people::People;
 use crate::widgets::Scroll;
 
+mod note;
+mod paging;
+
+pub use note::{Note, NoteNumber, Tab, name_of, picture_text, zoned};
+pub use paging::{Asked, NEAR_END, Older};
+
 const NOTE: u16 = 1;
 /// How many of the newest notes to ask for.
 const NEWEST: u16 = 50;
 /// How many older notes to ask for at a time. Relays may return fewer.
 const PAGE: u16 = 200;
-/// Older notes are asked for when this many rows, or fewer, follow the last one in view.
-const NEAR_END: usize = 10;
-/// Longer notes are shortened, in characters.
-const LONG: usize = 2000;
-
-/// Which notes are listed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Tab {
-    #[default]
-    Notes,
-    Replies,
-}
-
-/// Tells one note from another for as long as the user is signed in.
-pub type NoteNumber = u64;
-
-/// One of the user's notes.
-pub struct Note {
-    pub number: NoteNumber,
-    id: String,
-    /// Unix time in seconds, as claimed by the author.
-    created_at: u64,
-    /// As published, for copying.
-    original: String,
-    read: notes::Note,
-    /// The start of a long note.
-    shortened: Option<Vec<Part>>,
-}
-
-impl Note {
-    fn new(number: NoteNumber, event: &Event) -> Self {
-        let read = notes::Note::read(event);
-        Self {
-            number,
-            id: event.id.clone(),
-            created_at: event.created_at,
-            original: event.content.clone(),
-            shortened: shorten(&read.parts, LONG),
-            read,
-        }
-    }
-
-    /// What to show, which is the start of a long note.
-    pub fn parts(&self) -> &[Part] {
-        self.shortened.as_ref().unwrap_or(&self.read.parts)
-    }
-
-    pub fn is_shortened(&self) -> bool {
-        self.shortened.is_some()
-    }
-
-    /// The time of day it was made. Empty if it is outside the calendar.
-    pub fn time(&self) -> String {
-        zoned(self.created_at, &TimeZone::system())
-            .map(|time| time.strftime("%H:%M").to_string())
-            .unwrap_or_default()
-    }
-
-    fn tab(&self) -> Tab {
-        if self.read.reply.is_some() {
-            Tab::Replies
-        } else {
-            Tab::Notes
-        }
-    }
-
-    /// Newest first. Two from the same second are in order of ID.
-    fn order(&self) -> (std::cmp::Reverse<u64>, &str) {
-        (std::cmp::Reverse(self.created_at), &self.id)
-    }
-}
-
-/// A Unix time in a time zone. `None` if it is outside the calendar.
-pub fn zoned(time: u64, zone: &TimeZone) -> Option<ZonedDateTime> {
-    let time = Timestamp::from_second(i64::try_from(time).ok()?).ok()?;
-    Some(time.to_zoned_datetime(zone.clone()))
-}
-
 /// Who a reply answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answers {
@@ -127,59 +54,12 @@ pub enum RowKey {
     Note(NoteNumber),
 }
 
-/// What is known about notes older than the ones asked for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Older {
-    /// Nothing until relays answer.
-    #[default]
-    Unknown,
-    /// Some relay may have notes from this Unix time or earlier.
-    From(u64),
-    /// Every relay that answered has returned its oldest note.
-    None,
-}
-
-/// A request for notes, and what its relays have answered.
-struct Asked {
-    id: RequestId,
-    until: Option<u64>,
-    /// The newest time that some relay may have more from.
-    next: Option<u64>,
-    answered: bool,
-}
-
-impl Asked {
-    fn new(reader: &Reader, limit: u16, until: Option<u64>) -> Option<Self> {
-        let id = reader.request(Request {
-            about: About::FromUser,
-            kinds: vec![NOTE],
-            limit,
-            until,
-        })?;
-        Some(Self {
-            id,
-            until,
-            next: None,
-            answered: false,
-        })
-    }
-
-    /// One relay has finished. `oldest` is the time of its oldest note in this answer.
-    fn answered(&mut self, succeeded: bool, oldest: Option<u64>) {
-        self.answered |= succeeded || oldest.is_some();
-        let next = match oldest {
-            // Everything it returned is from one second. It would return the same again.
-            Some(oldest) if self.until == Some(oldest) => oldest.checked_sub(1),
-            oldest => oldest,
-        };
-        // The newest, or notes that only this relay has would be skipped.
-        self.next = self.next.max(next);
-    }
-
-    /// What this says about older notes. `None` if no relay answered.
-    fn older(&self) -> Option<Older> {
-        self.answered
-            .then(|| self.next.map_or(Older::None, Older::From))
+fn own_notes(limit: u16, until: Option<u64>) -> Request {
+    Request {
+        about: About::FromUser,
+        kinds: vec![NOTE],
+        limit,
+        until,
     }
 }
 
@@ -224,7 +104,7 @@ impl Notes {
 
     /// Asks relays for the newest notes.
     pub fn refresh(&mut self, reader: &Reader) -> Option<RequestId> {
-        self.newest = Asked::new(reader, NEWEST, None);
+        self.newest = Asked::new(reader, own_notes(NEWEST, None));
         self.newest.as_ref().map(|asked| asked.id)
     }
 
@@ -323,7 +203,7 @@ impl Notes {
         if (near_end || passed)
             && let Some(reader) = reader
         {
-            self.page = Asked::new(reader, PAGE, Some(until));
+            self.page = Asked::new(reader, own_notes(PAGE, Some(until)));
         }
     }
 
@@ -333,15 +213,11 @@ impl Notes {
         self.all
             .iter()
             .flat_map(|note| {
-                let mentioned = note.read.parts.iter().filter_map(|part| match part {
-                    Part::Person(person) => Some(*person),
-                    _ => None,
-                });
                 let answered = match self.answers(note) {
                     Some(Answers::Person(person)) => Some(person),
                     _ => None,
                 };
-                mentioned.chain(answered)
+                note.mentioned().chain(answered)
             })
             .filter(|person| seen.insert(*person))
             .collect()
@@ -397,7 +273,7 @@ impl Notes {
     /// Shows all of a long note.
     pub fn show_all(&mut self, number: NoteNumber) {
         if let Some(note) = self.all.iter_mut().find(|note| note.number == number) {
-            note.shortened = None;
+            note.show_all();
         }
     }
 
@@ -406,7 +282,7 @@ impl Notes {
     pub fn copy(&mut self, number: NoteNumber) -> Option<String> {
         let note = self.all.iter().find(|note| note.number == number)?;
         self.copied = Some(number);
-        Some(note.original.clone())
+        Some(note.original().to_owned())
     }
 
     /// Something in the rows has changed: a note, a name, or the time zone.
@@ -448,19 +324,6 @@ impl Notes {
             Row::Note { index, .. } => RowKey::Note(self.all[index].number),
         }
     }
-}
-
-/// The name to show for someone.
-pub fn name_of(person: PersonKey, people: &People) -> String {
-    people
-        .profile(person)
-        .and_then(|profile| profile.name())
-        .map_or_else(|| person.short_npub(), str::to_owned)
-}
-
-/// The words for a picture that is not loaded.
-pub fn picture_text(host: &str) -> String {
-    format!("Picture on {host}, not loaded")
 }
 
 /// All of a note's text as it is shown, in lower case.
