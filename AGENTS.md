@@ -67,10 +67,20 @@ architecture or branch work.
 - Long lists use `widgets::long_list`, which draws only the rows near the view. Keep its `Scroll`
   in the app's state, so the place is kept while a panel covers the list.
 - `Reader::request_saved` reads saved events and contacts no relay.
+- Refresh and Try again call `Reader::reconnect` before asking. It replaces only the connections
+  that have dropped or stopped answering, and looks for the relay list again only if there is none
+  to use or nobody answered the last time. Everything else about reconnecting is left to the SDK.
+- Nodyn checks again by itself when a relay that failed is back, at most once a minute
+  (`Checking::is_due`). A relay that refused is not a reason to.
+- `checking.rs` in the app knows how each check went, and `views/checking.rs` holds everything the
+  window says about it and about reaching the signer. Take new wording from there, so no two places
+  disagree. Only the relays the user writes to count, because no other is asked for their notes.
+  Never say "up to date" unless every one of them answered.
 - `nodyn_core::store` keeps the user's events in
   `~/.local/share/io.threenine.Nodyn/accounts/<public key>/events.sqlite3`. Only the reader's
   recorder task opens it, and only `Accounts::remove_all_except` deletes it, after it is closed.
   `followers.sqlite3` beside it, with the same rules, says who follows the user.
+  `checked` beside it holds the time of the last check that a relay answered.
   It holds the user's own kinds 0, 1, 3, 5 and 10002 and other people's kind 0, and never a
   secret. Add a kind in `Database::keeps` only when a view needs it.
 - Nodyn applies deletions (NIP-09) itself, in `store/database.rs`. Leave `nostr-sqlite`'s own

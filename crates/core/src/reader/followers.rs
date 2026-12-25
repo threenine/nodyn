@@ -20,7 +20,7 @@ use nostr::prelude::{Filter, Kind, PublicKey, Timestamp};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
-use super::client::Job;
+use super::client::{Job, Order};
 use super::recorder::Record;
 use super::{FollowerSearch, RelayAddress, RelayFailure, RelayRole, RequestId};
 use crate::profile::PersonKey;
@@ -50,7 +50,7 @@ pub(super) type Lists = Vec<(PersonKey, FollowList)>;
 pub(super) struct Place {
     pub address: RelayAddress,
     pub role: RelayRole,
-    pub jobs: UnboundedSender<Job>,
+    pub jobs: UnboundedSender<Order>,
 }
 
 /// One search for followers.
@@ -217,9 +217,9 @@ impl Search {
 
     async fn ask(&self, place: &Place, filter: Filter) -> (Lists, Result<u64, RelayFailure>) {
         let (reply, answer) = oneshot::channel();
-        let _ = place
-            .jobs
-            .send(Job::lists(self.id, filter, self.user, reply));
+        let _ = place.jobs.send(Order::Fetch(Box::new(Job::lists(
+            self.id, filter, self.user, reply,
+        ))));
         answer
             .await
             .unwrap_or((Vec::new(), Err(RelayFailure::Disconnected)))

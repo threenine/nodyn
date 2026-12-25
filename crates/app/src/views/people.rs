@@ -5,7 +5,8 @@ use cosmic::prelude::*;
 use cosmic::widget::{self, Id};
 use nodyn_core::profile::{PersonKey, Profile};
 
-use super::View;
+use super::checking::{self, heading};
+use super::{Below, Reach, View};
 use crate::app::Message;
 use crate::people::{Filter, Listing, People};
 use crate::theme;
@@ -86,18 +87,27 @@ pub fn panel_row_id(view: View, person: PersonKey) -> Id {
     Id::new(format!("panel-{}-{}", view.name(), person.to_hex()))
 }
 
-/// The full list, with search and filters. `selected` is whose profile shows beside it. `width` is that of the whole main area.
+/// The full list, with search and filters. `selected` is whose profile shows beside it. `width` is
+/// that of the whole main area.
 pub fn people<'a>(
     list: List<'a>,
     summary: Summary,
     selected: Option<PersonKey>,
+    reach: Reach<'a>,
     width: f32,
 ) -> Element<'a, Message> {
     let List {
         listing, people, ..
     } = list;
     let rows = listing.rows(people);
+    let below = if summary.nobody.is_none() {
+        Below::Saved("This list was saved on this computer.")
+    } else {
+        Below::Nothing
+    };
     let count = summary.nobody.is_none().then_some(summary.count);
+    // Where the count is while the user waits for a refresh.
+    let about = checking::running(reach).or(count).unwrap_or_default();
     let content: Element<'a, Message> = if rows.is_empty() {
         let why = summary.nobody.unwrap_or_else(|| no_match(list));
         widget::container(secondary(why))
@@ -146,8 +156,9 @@ pub fn people<'a>(
             .padding([12, PADDING, 0, PADDING])
     });
     widget::Column::new()
-        .push(header(list, count, width))
+        .push(header(list, about, width))
         .push(widget::divider::horizontal::default())
+        .push_maybe(checking::lines(reach, below, width))
         .push_maybe(loading)
         .push(content)
         .into()
@@ -173,23 +184,13 @@ fn on_one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The heading, count, filters and search, which stay put while the list scrolls.
-fn header(list: List<'_>, count: Option<String>, width: f32) -> Element<'_, Message> {
-    let heading = widget::text::title3(list.view.heading());
-    let count = count.map(secondary);
+/// The heading, what is said about the list, filters and search, which stay put while the list scrolls.
+fn header(list: List<'_>, about: String, width: f32) -> Element<'_, Message> {
     let one_line = match list.view {
         View::Followers => ONE_LINE_FOLLOWERS,
         _ => ONE_LINE,
     };
-    let heading: Element<'_, Message> = if width >= one_line {
-        widget::Row::new()
-            .align_y(Alignment::End)
-            .push(heading.width(Length::Fill))
-            .push_maybe(count)
-            .into()
-    } else {
-        widget::Column::new().push(heading).push_maybe(count).into()
-    };
+    let heading = heading(list.view.heading(), about, width >= one_line);
     let search = widget::search_input("Search people", list.listing.query())
         .id(Id::new("people-search"))
         .on_input(move |query| Message::SearchPeople(list.view, query))

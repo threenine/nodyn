@@ -20,6 +20,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 mod followers;
+mod reconnect;
 
 use super::client::{Timeouts, read};
 use super::*;
@@ -67,7 +68,21 @@ struct TestRelay {
 
 impl TestRelay {
     async fn start(script: Script) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_at("ws://127.0.0.1:0", script).await
+    }
+
+    /// Starts where another relay was, or could have been.
+    async fn start_at(url: &str, script: Script) -> Self {
+        let address = url.strip_prefix("ws://").unwrap();
+        // Another relay that was dropped there takes a moment to stop.
+        let deadline = Instant::now() + PATIENCE;
+        let listener = loop {
+            match TcpListener::bind(address).await {
+                Ok(listener) => break listener,
+                Err(error) => assert!(Instant::now() < deadline, "{error}"),
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let log = Arc::new(Log::default());
         let mut tasks = JoinSet::new();

@@ -8,7 +8,8 @@ use jiff::ZonedDateTime;
 use jiff::civil::Date;
 use nodyn_core::notes::{Link, Part};
 
-use super::View;
+use super::checking::{self, no_notes};
+use super::{Below, Reach, View};
 use crate::app::Message;
 use crate::notes::{Answers, Note, Notes, Row, Tab, name_of, picture_text};
 use crate::people::People;
@@ -20,6 +21,10 @@ const PADDING: u16 = 24;
 const ONE_LINE: f32 = 440.0;
 /// The narrowest main area with a picture's button beside its text.
 const PICTURE_ONE_LINE: f32 = 420.0;
+/// The narrowest main area with how up to date the notes are beside the heading.
+const STATUS_BESIDE: f32 = 540.0;
+/// The narrowest with that in full below the heading.
+const STATUS_IN_FULL: f32 = 400.0;
 const DAY_WIDTH: f32 = 52.0;
 /// About 62 letters. Longer lines are hard to follow.
 const TEXT_WIDTH: f32 = 540.0;
@@ -39,10 +44,17 @@ impl Tab {
 }
 
 /// `width` is that of the whole main area.
-pub fn notes<'a>(notes: &'a Notes, people: &'a People, width: f32) -> Element<'a, Message> {
+pub fn notes<'a>(
+    notes: &'a Notes,
+    people: &'a People,
+    reach: Reach<'a>,
+    width: f32,
+) -> Element<'a, Message> {
     let rows = notes.rows(people);
-    let content: Element<'a, Message> = if rows.is_empty() {
-        widget::container(widget::text::body(nothing(notes)).class(theme::SECONDARY_TEXT))
+    let content: Element<'a, Message> = if notes.is_empty() {
+        no_notes(reach, notes.is_looking())
+    } else if rows.is_empty() {
+        widget::container(widget::text::body(nothing(notes, reach)).class(theme::SECONDARY_TEXT))
             .padding(PADDING)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -75,15 +87,21 @@ pub fn notes<'a>(notes: &'a Notes, people: &'a People, width: f32) -> Element<'a
         .on_view(Message::NotesSeen)
         .into()
     };
+    let below = if notes.is_empty() {
+        Below::Explained
+    } else {
+        Below::Saved("These notes were saved on this computer.")
+    };
     widget::Column::new()
-        .push(header(notes, width))
+        .push(header(notes, reach, width))
         .push(line(true))
+        .push_maybe(checking::lines(reach, below, width))
         .push(content)
         .into()
 }
 
-/// Why there is nothing to list.
-fn nothing(notes: &Notes) -> String {
+/// Why there is nothing to list, although there is something in the other tab.
+fn nothing(notes: &Notes, reach: Reach<'_>) -> String {
     if notes.is_searching() {
         return format!(
             "Nothing matches “{}”. Search covers the notes saved on this computer.",
@@ -94,15 +112,32 @@ fn nothing(notes: &Notes) -> String {
         Tab::Notes => "notes",
         Tab::Replies => "replies",
     };
-    if notes.is_looking() {
-        format!("Looking for your {what}…")
-    } else {
-        format!("No {what} to show yet.")
+    let outcome = reach.checking.outcome();
+    match outcome {
+        _ if notes.is_looking() || reach.checking.is_running() => {
+            format!("Looking for your {what}…")
+        }
+        Some(outcome) if outcome.answered == outcome.relays && outcome.problem.is_none() => {
+            format!("No {what} to show yet.")
+        }
+        // Relays that did not answer may have some.
+        _ => format!("No {what} found so far."),
     }
 }
 
 /// The heading, tabs and search, which stay put while the notes scroll.
-fn header(notes: &Notes, width: f32) -> Element<'_, Message> {
+fn header<'a>(notes: &'a Notes, reach: Reach<'_>, width: f32) -> Element<'a, Message> {
+    let is_beside = width >= STATUS_BESIDE;
+    let status = checking::status(reach, !notes.is_empty(), width < STATUS_IN_FULL);
+    let heading = checking::heading(View::Notes.heading(), status, is_beside);
+    let header = widget::Column::new()
+        .spacing(14)
+        .padding([20, PADDING, 16, PADDING])
+        .push(heading);
+    // There is nothing to choose from or search in.
+    if notes.is_empty() {
+        return header.into();
+    }
     let tabs = tabs(
         [Tab::Notes, Tab::Replies].map(|tab| {
             let id = Id::new(format!("notes-tab-{}", tab.name()));
@@ -135,12 +170,7 @@ fn header(notes: &Notes, width: f32) -> Element<'_, Message> {
             .push(search)
             .into()
     };
-    widget::Column::new()
-        .spacing(14)
-        .padding([20, PADDING, 16, PADDING])
-        .push(widget::text::title3(View::Notes.heading()))
-        .push(controls)
-        .into()
+    header.push(controls).into()
 }
 
 /// A thin line across, or the space for one, so that a row stays the same height when another
@@ -297,7 +327,7 @@ fn picture<'a>(link: &Link, id: Id, width: f32) -> Element<'a, Message> {
             .into()
     };
     widget::container(content)
-        .class(filled(|theme| colours(theme).selected_background))
+        .class(filled(|theme| colours(theme).selected_background, 10.0))
         .into()
 }
 

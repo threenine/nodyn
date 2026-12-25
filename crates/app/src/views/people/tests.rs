@@ -2,8 +2,11 @@ use cosmic::iced::core::keyboard::key::Named;
 use cosmic::iced::core::widget::operation::focusable;
 use cosmic::iced::{Rectangle, Size};
 
+use nodyn_core::reader::{RelayFailure, RelayState};
+
 use super::*;
 use crate::app::Link;
+use crate::checking::{Checking, tests as checking};
 use crate::followers::Followers;
 use crate::followers::tests::followed_by;
 use crate::follows::tests::{following, person};
@@ -32,6 +35,8 @@ struct Window {
     notes: Notes,
     follows: Follows,
     followers: Followers,
+    checking: Checking,
+    relays: Vec<RelayState>,
 }
 
 impl Window {
@@ -44,6 +49,8 @@ impl Window {
             notes: Notes::new(person(0)),
             follows: following(person(0), &oldest_first),
             followers: Followers::default(),
+            checking: Checking::default(),
+            relays: Vec::new(),
         }
     }
 
@@ -66,6 +73,8 @@ impl Window {
             notes,
             follows,
             followers,
+            checking,
+            relays,
         } = self;
         home(
             *state,
@@ -77,9 +86,10 @@ impl Window {
                 follows,
                 followers,
                 relays: crate::views::UserRelays {
-                    listed: &[],
+                    listed: relays,
                     unavailable: None,
                 },
+                checking,
             },
             None,
         )
@@ -522,5 +532,32 @@ fn the_app_hears_when_the_pointer_is_over_followers() {
             });
             assert_eq!(heard, Some(expected), "{home:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_shows_in_place_of_the_count() {
+    for size in [SMALLEST, WIDE] {
+        let mut window = Window::new(FOLLOWING, 2);
+        let mut screen = Screen::new(size);
+        window.relays = checking::write_relays(4);
+        let count = "2 people in your follow list";
+        let row = |window: &Window, screen: &mut Screen| {
+            screen.text(window.view(), &person(1).short_npub()).unwrap()
+        };
+        assert!(window.shows(&mut screen, count));
+        let before = row(&window, &mut screen);
+        window.checking = checking::running(&window.relays, &[]).await;
+        assert!(window.shows(&mut screen, "Checking 4 relays"));
+        assert!(!window.shows(&mut screen, count));
+        assert_eq!(row(&window, &mut screen), before);
+
+        let failed = vec![Err(RelayFailure::Unreachable); 4];
+        window.checking = checking::finished(&window.relays, &failed, None).await;
+        assert!(window.shows(&mut screen, count));
+        // The signer in these tests cannot be reached either.
+        let both = "Your relays and your signer could not be reached. This list was saved on \
+                    this computer.";
+        assert!(window.shows(&mut screen, both));
     }
 }

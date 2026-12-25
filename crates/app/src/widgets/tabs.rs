@@ -26,7 +26,10 @@ pub fn tabs<'a>(tabs: impl IntoIterator<Item = Tab<'a>>, is_tight: bool) -> Elem
     }
     widget::container(row)
         .padding(2)
-        .class(filled(|theme| theme.cosmic().background(false).base.into()))
+        .class(filled(
+            |theme| theme.cosmic().background(false).base.into(),
+            10.0,
+        ))
         .into()
 }
 
@@ -63,12 +66,15 @@ fn tab((name, id, is_open, message): Tab<'_>, padding: u16) -> Element<'_, Messa
         .into()
 }
 
-/// A rounded area in one colour.
-pub fn filled<'a>(colour: fn(&cosmic::Theme) -> Color) -> cosmic::theme::Container<'a> {
+/// An area in one colour, with rounded corners.
+pub fn filled<'a>(
+    colour: fn(&cosmic::Theme) -> Color,
+    radius: f32,
+) -> cosmic::theme::Container<'a> {
     cosmic::theme::Container::custom(move |theme| container::Style {
         background: Some(Background::Color(colour(theme))),
         border: Border {
-            radius: 10.0.into(),
+            radius: radius.into(),
             ..Border::default()
         },
         ..container::Style::default()

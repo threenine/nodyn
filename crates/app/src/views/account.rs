@@ -59,7 +59,7 @@ pub fn account<'a>(
 fn signer<'a>(link: &Link) -> Element<'a, Message> {
     match link {
         Link::Connected(_) => widget::text::body("Connected to your signer.").into(),
-        Link::Reconnecting | Link::Silent { retrying: true, .. } => widget::Row::new()
+        Link::Reconnecting { .. } | Link::Silent { retrying: true, .. } => widget::Row::new()
             .spacing(8)
             .align_y(Alignment::Center)
             .push(widget::progress_bar::indeterminate_circular().size(16.0))
@@ -119,10 +119,14 @@ fn no_relays(why: Option<Unavailable>) -> &'static str {
     }
 }
 
+/// A relay's address, without what nearly all start with. One that starts with `ws://` is not
+/// encrypted, so that stays visible.
+pub(super) fn short_address(relay: &RelayState) -> &str {
+    let address = relay.address.as_str();
+    address.strip_prefix("wss://").unwrap_or(address)
+}
+
 fn relay(state: &RelayState, wide: bool) -> Element<'_, Message> {
-    let address = state.address.as_str();
-    // Nearly all start with this. One that does not is not encrypted, so that stays visible.
-    let address = address.strip_prefix("wss://").unwrap_or(address);
     let role = match state.role {
         RelayRole::Both => "Read and write",
         RelayRole::Read => "Read",
@@ -131,7 +135,7 @@ fn relay(state: &RelayState, wide: bool) -> Element<'_, Message> {
     let caption = |text| widget::text::caption(text).class(theme::SECONDARY_TEXT);
     let about = widget::Column::new()
         .width(Length::Fill)
-        .push(long_text(address))
+        .push(long_text(short_address(state)))
         .push(caption(condition(state)));
     if !wide {
         return about.push(caption(role)).into();

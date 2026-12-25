@@ -1,7 +1,6 @@
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::app::CosmicFlags;
 use cosmic::cosmic_config::CosmicConfigEntry;
@@ -25,6 +24,7 @@ use nodyn_core::signer::{
 };
 use nodyn_core::store::Accounts;
 
+use crate::checking::Checking;
 use crate::followers::Followers;
 use crate::follows::Follows;
 use crate::notes::{NoteNumber, Notes, RowKey, Tab};
@@ -88,8 +88,11 @@ pub enum Link {
         /// Whether the user has asked to try again and is waiting.
         retrying: bool,
     },
-    /// Reconnecting from the saved session.
-    Reconnecting,
+    /// Connecting from the saved session.
+    Reconnecting {
+        /// Whether that has failed before, and the user has asked to try again.
+        again: bool,
+    },
     /// The signer did not answer: reading still works, signing does not.
     Offline,
     /// The signer answered but refused, for example because the user removed Nodyn
@@ -110,7 +113,7 @@ impl Link {
     fn signer(&self) -> Option<&RemoteSigner> {
         match self {
             Self::Connected(signer) | Self::Silent { signer, .. } => Some(signer),
-            Self::Reconnecting | Self::Offline | Self::Refused => None,
+            Self::Reconnecting { .. } | Self::Offline | Self::Refused => None,
         }
     }
 
@@ -162,9 +165,9 @@ struct Reading {
     /// Why there are no relays, if that is known.
     unavailable: Option<Unavailable>,
     relays: Vec<RelayState>,
-    /// Requests for the user's own events that some relay has still to answer. Requests about
-    /// other people are kept apart, in `people`, so a slow one never holds up a refresh.
-    unfinished: HashSet<RequestId>,
+    /// Requests for the user's own events. Requests about other people are kept apart, in
+    /// `people`, so a slow one never holds up a refresh.
+    checking: Checking,
     people: People,
     notes: Notes,
     follows: Follows,
@@ -193,8 +196,10 @@ impl Reading {
                 self.reader = Some(reader);
                 self.ask_again();
             }
+            Update::LastChecked(time) => self.checking.checked_before(time),
             Update::Unavailable(reason) => {
                 self.unavailable = Some(reason);
+                self.checking.unavailable(reason);
                 self.follows.unavailable(reason);
                 self.followers.unavailable(Some(reason));
                 self.relays.clear();
@@ -218,11 +223,21 @@ impl Reading {
                     {
                         state.connection = Connection::Disconnected;
                     }
+                    if relay.connection != Connection::Connected
+                        && state.connection == Connection::Connected
+                    {
+                        self.checking.connected(&state.address);
+                    }
                     *relay = state;
                 }
             }
             Update::Finished(request) => {
-                self.unfinished.remove(&request);
+                let checked = self
+                    .checking
+                    .finished(request, &self.relays, self.unavailable);
+                if let (Some(time), Some(reader)) = (checked, &self.reader) {
+                    reader.save_checked(time);
+                }
                 self.people.finished(request, self.reader.as_ref());
                 self.follows.finished(request);
                 self.notes.finished(request, self.reader.as_ref());
@@ -233,6 +248,7 @@ impl Reading {
                 }
             }
             Update::Saved { request, events } => {
+                self.checking.saved(request, &events);
                 self.add(request, &events);
                 self.name_people();
                 // They come one after another when Nodyn starts, before the user has looked.
@@ -253,10 +269,11 @@ impl Reading {
             }
             Update::Answered {
                 request,
+                relay,
                 result,
                 oldest,
-                ..
             } => {
+                self.checking.answered(request, relay, &result);
                 self.people.answered(request, result.is_ok());
                 self.follows.answered(request, result.is_ok());
                 self.notes.answered(request, &result, oldest);
@@ -273,6 +290,7 @@ impl Reading {
             }
             Update::FollowerSearch { request, search } => self.followers.progress(request, search),
         }
+        self.check_if_due();
     }
 
     fn add(&mut self, request: RequestId, events: &[Event]) {
@@ -350,18 +368,31 @@ impl Reading {
         if let Some(reader) = &self.reader {
             let [newest, deletions] = request_newest(reader);
             self.follows.asked(newest);
-            self.unfinished.extend(newest.into_iter().chain(deletions));
-            self.unfinished.extend(self.notes.refresh(reader));
+            let notes = self.notes.refresh(reader);
+            self.checking.start(notes, [newest, deletions]);
             self.people.refresh(reader);
             // Not one of the unfinished, because it can take minutes.
             self.followers.ask(reader);
         }
     }
 
-    /// Asks for the newest events again, unless the last requests are still being answered.
+    /// Asks for the newest events again, unless the last requests are still being answered. Tries
+    /// again to reach any relay, or to find the relay list, if that did not work before.
     fn refresh(&mut self) {
-        if self.unfinished.is_empty() {
+        if let Some(reader) = &self.reader
+            && !self.checking.is_running()
+        {
+            reader.reconnect();
+            // It is being looked for again.
+            self.unavailable = None;
             self.ask_again();
+        }
+    }
+
+    /// Checks without being asked if a relay that failed is back.
+    fn check_if_due(&mut self) {
+        if self.checking.is_due(Instant::now()) {
+            self.refresh();
         }
     }
 }
@@ -434,7 +465,10 @@ pub enum Message {
     CopyNpub(PersonKey),
     Cancel,
     SignInFinished(Attempt, Result<SignedIn, SignInError>),
+    /// Tries again to reach the signer.
     Retry,
+    /// Tries again to reach both the signer and the relays.
+    RetryAll,
     Reconnected(Attempt, Result<RemoteSigner, SignInError>),
     /// Whether the signer from an attempt still answers.
     Checked(Attempt, Check),
@@ -610,6 +644,7 @@ impl cosmic::Application for App {
                     followers,
                     relays,
                     unavailable,
+                    checking,
                     ..
                 } = &self.reading;
                 let known = Known {
@@ -621,6 +656,7 @@ impl cosmic::Application for App {
                         listed: relays,
                         unavailable: *unavailable,
                     },
+                    checking,
                 };
                 return views::home(self.home, *user, link, known, self.error.as_deref());
             }
@@ -705,6 +741,10 @@ impl cosmic::Application for App {
                 return self.sign_in_finished(attempt, result);
             }
             Message::Retry => return self.retry(),
+            Message::RetryAll => {
+                self.reading.refresh();
+                return self.retry();
+            }
             Message::Reconnected(attempt, result) => return self.reconnected(attempt, result),
             Message::Checked(attempt, check) => self.checked(attempt, check),
             Message::SignOut => return self.sign_out(),
@@ -797,6 +837,7 @@ impl cosmic::Application for App {
             // The time zone may have changed too.
             Message::Minute => {
                 self.reading.notes.changed();
+                self.reading.check_if_due();
                 if self.home.panel == Some(Panel::Account) {
                     return self.check_signer();
                 }
@@ -917,7 +958,7 @@ impl App {
             Loaded::Session { user, session } => {
                 // Show the account straight away and reconnect behind it, so an
                 // offline signer does not hold up the app.
-                self.signed_in(user, Link::Reconnecting, &session);
+                self.signed_in(user, Link::Reconnecting { again: false }, &session);
                 return self.reconnect(Some(session));
             }
             Loaded::Discarded(error) | Loaded::KeyringFailed(error) => {
@@ -1045,11 +1086,11 @@ impl App {
                 self.check_signer()
             }
             Link::Offline | Link::Refused => {
-                *link = Link::Reconnecting;
+                *link = Link::Reconnecting { again: true };
                 self.error = None;
                 self.reconnect(None)
             }
-            Link::Connected(_) | Link::Reconnecting => Task::none(),
+            Link::Connected(_) | Link::Reconnecting { .. } => Task::none(),
         }
     }
 
@@ -1114,7 +1155,7 @@ impl App {
             && matches!(
                 self.account,
                 Account::SignedIn {
-                    link: Link::Reconnecting,
+                    link: Link::Reconnecting { .. },
                     ..
                 }
             );
@@ -1141,7 +1182,10 @@ impl App {
             }
             Err(error) => {
                 *link = Link::after_failure(&error);
-                self.error = Some(error.to_string());
+                // Otherwise the window says it already, for as long as it is so.
+                if matches!(error, SignInError::Keyring(_)) {
+                    self.error = Some(error.to_string());
+                }
             }
         }
         Task::none()
@@ -1566,12 +1610,12 @@ mod tests {
         let sign_in = app.reading.sign_in;
         let _ = app.update(Message::Reading(sign_in, Update::Started(reader)));
         let _ = app.update(Message::OpenProfile(user(), widgets::account_button()));
-        for request in app.reading.unfinished.clone() {
+        for request in app.reading.checking.unfinished.clone() {
             let _ = app.update(Message::Reading(sign_in, Update::Finished(request)));
         }
-        assert!(app.reading.unfinished.is_empty());
+        assert!(app.reading.checking.unfinished.is_empty());
         let _ = app.update(Message::Refresh);
-        assert_eq!(app.reading.unfinished.len(), 3);
+        assert_eq!(app.reading.checking.unfinished.len(), 3);
     }
 
     #[test]
@@ -1808,20 +1852,111 @@ mod tests {
         let mut reading = Reading::default();
         // Nothing to ask yet.
         reading.refresh();
-        assert!(reading.unfinished.is_empty());
+        assert!(reading.checking.unfinished.is_empty());
 
         reading.update(0, updates.next().await.unwrap());
-        let first = reading.unfinished.clone();
+        let first = reading.checking.unfinished.clone();
         assert_eq!(first.len(), 3);
         reading.refresh();
-        assert_eq!(reading.unfinished, first);
+        assert_eq!(reading.checking.unfinished, first);
 
-        while !reading.unfinished.is_empty() {
+        while !reading.checking.unfinished.is_empty() {
             reading.update(0, updates.next().await.unwrap());
         }
         reading.refresh();
-        assert_eq!(reading.unfinished.len(), 3);
-        assert!(reading.unfinished.is_disjoint(&first));
+        assert_eq!(reading.checking.unfinished.len(), 3);
+        assert!(reading.checking.unfinished.is_disjoint(&first));
+    }
+
+    /// The app, reading for real with no relays to ask, once the first check is over.
+    async fn reading_nothing() -> (
+        std::pin::Pin<Box<dyn Stream<Item = Update> + Send>>,
+        tempfile::TempDir,
+        App,
+    ) {
+        let settings = ReaderSettings::new(KEY, []).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut updates: std::pin::Pin<Box<dyn Stream<Item = Update> + Send>> =
+            Box::pin(reader::read(settings, Accounts::at(folder.path())));
+        let mut app = signed_in();
+        while app.reading.checking.outcome().is_none() || app.reading.checking.is_running() {
+            let update = updates.next().await.unwrap();
+            let _ = app.update(Message::Reading(app.reading.sign_in, update));
+        }
+        (updates, folder, app)
+    }
+
+    #[tokio::test]
+    async fn trying_again_looks_for_the_relay_list_again() {
+        use crate::checking::Problem;
+
+        let (mut updates, _folder, mut app) = reading_nothing().await;
+        let unreachable = Unavailable::SignInRelaysUnreachable;
+        let problem = Some(Problem::Unavailable(unreachable));
+        assert_eq!(app.reading.checking.problem(), problem);
+        assert_eq!(app.reading.unavailable, Some(unreachable));
+
+        // Both, while neither can be reached.
+        assert_eq!(app.update(Message::RetryAll).units(), 1);
+        assert!(matches!(link(&app), Link::Reconnecting { again: true }));
+        assert_eq!(app.reading.unavailable, None);
+        assert!(app.reading.checking.is_running());
+        let running = app.reading.checking.unfinished.clone();
+        let _ = app.update(Message::Refresh);
+        assert_eq!(app.reading.checking.unfinished, running);
+        while app.reading.checking.is_running() {
+            let update = updates.next().await.unwrap();
+            let _ = app.update(Message::Reading(app.reading.sign_in, update));
+        }
+        assert_eq!(app.reading.unavailable, Some(unreachable));
+    }
+
+    /// The reader goes with the test, and what it would say is made up here.
+    #[tokio::test]
+    async fn a_relay_that_comes_back_is_checked_without_being_asked() {
+        let (_updates, _folder, mut app) = reading_nothing().await;
+        let a = |connection| relay("wss://a.example", connection);
+        let reading = &mut app.reading;
+        reading.update(1, Update::Relays(vec![a(Connection::Disconnected)]));
+        reading.refresh();
+        let failed = || Err(nodyn_core::reader::RelayFailure::Unreachable);
+        let fail = |reading: &mut Reading| {
+            // Every request, one of which is for the notes.
+            for request in reading.checking.unfinished.clone() {
+                reading
+                    .checking
+                    .answered(request, a(Connection::Connected).address, &failed());
+                reading.update(1, Update::Finished(request));
+            }
+            assert!(!reading.checking.is_running());
+        };
+        fail(reading);
+        reading.update(1, Update::Relay(a(Connection::Connecting)));
+        assert!(!reading.checking.is_running());
+        reading.update(1, Update::Relay(a(Connection::Connected)));
+        assert!(reading.checking.is_running());
+
+        // It drops and comes back again. That waits for a minute to pass.
+        fail(reading);
+        reading.update(1, Update::Relay(a(Connection::Disconnected)));
+        reading.update(1, Update::Relay(a(Connection::Connected)));
+        assert!(!reading.checking.is_running());
+    }
+
+    #[test]
+    fn a_signer_that_cannot_be_reached_is_reported_once() {
+        for (error, is_shown) in [
+            (SignInError::Timeout, false),
+            (SignInError::Rejected("Visit evil.example".into()), false),
+            (SignInError::Signer("relay down".into()), false),
+            (SignInError::Keyring("locked".into()), true),
+        ] {
+            let mut app = signed_in();
+            app.show_home(user(), Link::Reconnecting { again: false }, None);
+            let _ = app.update(Message::Reconnected(app.attempt, Err(error)));
+            assert!(matches!(link(&app), Link::Offline | Link::Refused));
+            assert_eq!(app.error.is_some(), is_shown, "{:?}", app.error);
+        }
     }
 
     /// Reads for real, from a relay address nothing listens on.
