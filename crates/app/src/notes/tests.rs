@@ -3,6 +3,7 @@ use std::time::Duration;
 use jiff::civil::date;
 use nodyn_core::reader::{ReaderSettings, Update};
 
+use super::note::LONG;
 use super::*;
 use crate::people::tests::{Updates, reader};
 

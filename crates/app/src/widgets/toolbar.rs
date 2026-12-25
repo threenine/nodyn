@@ -14,9 +14,14 @@ use crate::views::{Home, Panel, View};
 const PADDING: f32 = 8.0;
 const SPACING: f32 = 4.0;
 const ITEM_HEIGHT: f32 = 60.0;
-/// The five items, with the gaps between them and around the space that pushes the last two
-/// to the bottom.
-const ITEMS_HEIGHT: f32 = 5.0 * ITEM_HEIGHT + 5.0 * SPACING + 2.0 * PADDING;
+/// So that every item fits the smallest window.
+const SHORT_ITEM_HEIGHT: f32 = 56.0;
+
+/// The six items, with the gaps between them and around the space that pushes the last two to
+/// the bottom.
+const fn items_height(item: f32) -> f32 {
+    6.0 * item + 6.0 * SPACING + 2.0 * PADDING
+}
 
 /// The Account button. Focus returns here when a panel closes.
 pub fn account_button() -> Id {
@@ -32,6 +37,14 @@ pub fn toolbar_width(wide: bool) -> f32 {
 pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Element<'a, Message> {
     // Less at the sides when narrow, or the focus ring touches the longest labels.
     let sides = if wide { PADDING } else { 4.0 };
+    let item_height = if height < items_height(ITEM_HEIGHT) {
+        SHORT_ITEM_HEIGHT
+    } else {
+        ITEM_HEIGHT
+    };
+    let item = |label, id, picture, current, on_press| {
+        item(label, id, picture, current, on_press, item_height)
+    };
     let view = |view: View, id, svg| {
         // A profile opens from the view, which is still where the user is.
         let current = home.panel != Some(Panel::Account) && home.view == view;
@@ -40,6 +53,11 @@ pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Elem
     let items = widget::Column::new()
         .spacing(SPACING)
         .padding([PADDING, sides])
+        .push(view(
+            View::Feed,
+            Id::new("toolbar-feed"),
+            include_bytes!("../../../../resources/icons/toolbar/feed.svg"),
+        ))
         .push(view(
             View::Notes,
             Id::new("toolbar-notes"),
@@ -56,7 +74,7 @@ pub fn toolbar<'a>(home: Home, user: PersonKey, wide: bool, height: f32) -> Elem
             include_bytes!("../../../../resources/icons/toolbar/followers.svg"),
         ))
         // Not `Length::Fill`, which has no meaning inside something that scrolls.
-        .push(widget::Space::new().height((height - ITEMS_HEIGHT).max(0.0)))
+        .push(widget::Space::new().height((height - items_height(item_height)).max(0.0)))
         .push(item(
             "Refresh",
             Id::new("toolbar-refresh"),
@@ -90,6 +108,7 @@ fn item<'a>(
     picture: Element<'a, Message>,
     current: bool,
     on_press: Message,
+    height: f32,
 ) -> Element<'a, Message> {
     let mut text = widget::text::caption(label);
     if current {
@@ -108,7 +127,7 @@ fn item<'a>(
     .id(id)
     .padding(0)
     .width(Length::Fill)
-    .height(ITEM_HEIGHT)
+    .height(height)
     .class(class(current))
     .on_press(on_press)
     .into()

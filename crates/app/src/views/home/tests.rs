@@ -19,7 +19,14 @@ use crate::widgets::testing::{Screen, label, settings};
 
 /// The smallest window, less libcosmic's header, borders and padding.
 const SMALLEST: Size = Size::new(344.0, 390.0);
-const LABELS: [&str; 5] = ["Notes", "Following", "Followers", "Refresh", "Account"];
+const LABELS: [&str; 6] = [
+    "Feed",
+    "Notes",
+    "Following",
+    "Followers",
+    "Refresh",
+    "Account",
+];
 
 type Ui<'a> = Simulator<'a, Message, cosmic::Theme, cosmic::Renderer>;
 
@@ -59,6 +66,7 @@ fn known(people: &People) -> Known<'_> {
     Known {
         people,
         notes: no_notes(),
+        feed: Box::leak(Box::default()),
         follows: no_follows(),
         followers: no_followers(),
         relays: UserRelays {
@@ -110,6 +118,20 @@ fn the_right_column_needs_a_900px_window() {
 }
 
 #[test]
+fn the_feed_has_the_right_column_too_and_says_why_it_is_empty() {
+    for (size, wide) in [(Size::new(884.0, 700.0), true), (SMALLEST, false)] {
+        let state = Home {
+            view: View::Feed,
+            ..Home::default()
+        };
+        let mut ui = ui(size, state, None);
+        assert_eq!(shows(&mut ui, NO_FOLLOWERS), wide);
+        // In the feed itself, and in the panel beside it.
+        in_window(&mut ui, size, NO_FOLLOWS);
+    }
+}
+
+#[test]
 fn an_open_panel_replaces_the_right_column_or_the_main_area() {
     let heading = View::Notes.heading();
     let mut wide = ui(Size::new(884.0, 700.0), ACCOUNT_OPEN, None);
@@ -140,6 +162,7 @@ fn toolbar_labels_fit_the_smallest_window() {
     for label in LABELS {
         // Bold when current, which is wider.
         let current = match label {
+            "Feed" => View::Feed,
             "Following" => View::Following,
             "Followers" => View::Followers,
             _ => View::Notes,
@@ -328,6 +351,7 @@ fn a_very_short_window_scrolls_to_account() {
 
 fn is_message_for(label: &str, message: &Message) -> bool {
     match label {
+        "Feed" => matches!(message, Message::Show(View::Feed)),
         "Notes" => matches!(message, Message::Show(View::Notes)),
         "Following" => matches!(message, Message::Show(View::Following)),
         "Followers" => matches!(message, Message::Show(View::Followers)),
@@ -530,7 +554,7 @@ fn the_signer_is_mentioned_once_and_not_while_connecting_at_startup() {
         let mut ui: Ui<'_> = Simulator::with_size(settings(), wide, view);
         shows(&mut ui, LINE)
     };
-    for view in [View::Notes, View::Following, View::Followers] {
+    for view in [View::Feed, View::Notes, View::Following, View::Followers] {
         let state = Home {
             view,
             ..Home::default()

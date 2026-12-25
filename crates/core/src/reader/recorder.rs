@@ -14,7 +14,7 @@ use super::{
     Event, Follower, FollowerSearch, RelayFailure, RelayState, RequestId, Unavailable, Update,
 };
 use crate::profile::PersonKey;
-use crate::store::{Accounts, Database, Followers, Known, Saved, Searched};
+use crate::store::{Accounts, Database, Followers, Known, NotesOf, Saved, Searched};
 
 /// Something for the recorder to save or pass on.
 pub(super) enum Record {
@@ -48,7 +48,7 @@ pub(super) enum Record {
     /// A search for followers is over.
     FollowersDone(RequestId),
     /// When notes were last looked for, to save.
-    Checked(u64),
+    Checked(NotesOf, u64),
     /// A newer relay list to save.
     RelayList(Box<NostrEvent>),
     /// Reading starts on these relays. Relays asked before now will not answer.
@@ -60,6 +60,8 @@ pub(super) enum Record {
 /// What to answer from the store.
 enum Begin {
     Events(Filter),
+    /// Notes by the people the user follows.
+    Feed,
     Followers,
 }
 
@@ -85,8 +87,10 @@ impl Recorder {
         // database is never deleted while SQLite is still using it.
         tokio::spawn(async move {
             let mut database = Database::open(&accounts, user).await;
-            if let Some(time) = database.last_checked().await {
-                let _ = updates.send(Update::LastChecked(time));
+            for of in [NotesOf::User, NotesOf::Followed] {
+                if let Some(time) = database.last_checked(of).await {
+                    let _ = updates.send(Update::LastChecked(of, time));
+                }
             }
             let _ = list_sender.send(database.relay_list().await);
             let followers = Followers::open(database.folder()).await;
@@ -105,6 +109,11 @@ impl Recorder {
     pub fn begin(&self, id: RequestId, filter: Filter) {
         // Sending fails only once the app has stopped reading.
         let _ = self.begins.send((id, Begin::Events(filter)));
+    }
+
+    /// Answers with the saved notes by the people the user follows.
+    pub fn begin_feed(&self, id: RequestId) {
+        let _ = self.begins.send((id, Begin::Feed));
     }
 
     /// Answers a search for followers with those already known.
@@ -140,6 +149,10 @@ impl Recording {
         mut begins: UnboundedReceiver<(RequestId, Begin)>,
         mut records: UnboundedReceiver<Record>,
     ) {
+        // Once the first requests have been answered and nothing else is waiting, so that it
+        // never holds them up.
+        let mut is_tidy = false;
+        let mut has_begun = false;
         loop {
             let record = tokio::select! {
                 biased;
@@ -147,9 +160,15 @@ impl Recording {
                 () = self.updates.closed() => return,
                 Some((id, begin)) = begins.recv() => {
                     self.begin(id, begin).await;
+                    has_begun = true;
                     continue;
                 }
                 record = records.recv() => record,
+                () = std::future::ready(()), if has_begun && !is_tidy => {
+                    is_tidy = true;
+                    self.database.tidy().await;
+                    continue;
+                }
             };
             let Some(record) = record else { return };
             // A request may have begun just after the check above, and its records must
@@ -167,8 +186,9 @@ impl Recording {
     }
 
     async fn begin(&mut self, request: RequestId, begin: Begin) {
-        let filter = match begin {
-            Begin::Events(filter) => filter,
+        let events = match begin {
+            Begin::Events(filter) => self.database.find(filter).await,
+            Begin::Feed => self.database.feed().await,
             Begin::Followers => {
                 self.requests.insert(request, InProgress::default());
                 let known = &self.followers.known().people;
@@ -178,7 +198,6 @@ impl Recording {
                 return;
             }
         };
-        let events = self.database.find(filter).await;
         let in_progress = InProgress {
             sent: events.iter().map(|event| event.id).collect(),
             unfinished: None,
@@ -250,7 +269,7 @@ impl Recording {
                     self.send(Update::Finished(id));
                 }
             }
-            Record::Checked(time) => self.database.save_checked(time).await,
+            Record::Checked(of, time) => self.database.save_checked(of, time).await,
             Record::RelayList(list) => {
                 self.save(&list).await;
             }

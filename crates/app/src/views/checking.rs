@@ -7,10 +7,11 @@ use cosmic::widget;
 use jiff::ZonedDateTime;
 use jiff::tz::TimeZone;
 use nodyn_core::reader::{RelayState, Unavailable};
+use nodyn_core::store::NotesOf;
 
 use super::account::short_address;
 use crate::app::{Link, Message};
-use crate::checking::{Checking, Outcome, Problem, Progress, asked};
+use crate::checking::{Checking, Outcome, Problem, Progress};
 use crate::notes::zoned;
 use crate::theme::{self, colours};
 use crate::widgets::{filled, long_text, one_line};
@@ -20,6 +21,11 @@ const PADDING: u16 = 24;
 const BUTTON_BESIDE: f32 = 480.0;
 /// About as wide as is easy to read.
 const TEXT_WIDTH: f32 = 460.0;
+
+/// The narrowest main area with how up to date the notes are beside the heading.
+pub const STATUS_BESIDE: f32 = 540.0;
+/// The narrowest with that in full below the heading.
+pub const STATUS_IN_FULL: f32 = 400.0;
 
 /// What there is to say about the signer above a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +100,7 @@ pub fn running(reach: Reach<'_>) -> Option<String> {
         if reach.relays.is_empty() {
             return "Looking for your relays".into();
         }
-        match asked(reach.relays).count() {
+        match reach.checking.asked(reach.relays).count() {
             0 => "Checking your relays".into(),
             number => format!("Checking {}", relays(number)),
         }
@@ -171,7 +177,10 @@ pub fn lines<'a>(reach: Reach<'_>, below: Below, width: f32) -> Option<Element<'
             (OFFLINE, again(Message::RetryAll, reach.is_retrying()))
         } else {
             let is_retrying = reach.checking.is_running();
-            (explain(problem).0, again(Message::Refresh, is_retrying))
+            (
+                explain(problem, reach.checking.of()).0,
+                again(Message::Refresh, is_retrying),
+            )
         };
         lines.push(line(format!("{text}. {saved}"), button, width));
     }
@@ -216,8 +225,33 @@ fn line<'a>(
 const OFFLINE: &str = "Your relays and your signer could not be reached";
 
 /// What is wrong, as a heading and an explanation.
-fn explain(problem: Problem) -> (&'static str, &'static str) {
+fn explain(problem: Problem, of: NotesOf) -> (&'static str, &'static str) {
+    let is_own = of == NotesOf::User;
     match problem {
+        Problem::Unreachable if !is_own => (
+            "Your relays could not be reached",
+            "None of them answered, so Nodyn cannot look for notes by the people you follow. \
+             Check your network connection, then try again.",
+        ),
+        Problem::Refused if !is_own => (
+            "Your relays refused to send any notes",
+            "Some relays only answer people who sign in to them, which Nodyn cannot do.",
+        ),
+        Problem::Unavailable(Unavailable::NoRelayList) if !is_own => (
+            "Nodyn could not find any relays for your profile",
+            "Your relay list says which relays, or servers, to read notes from. The relays you \
+             signed in with do not have one for you.",
+        ),
+        Problem::Unavailable(Unavailable::NoUsableRelays) if !is_own => (
+            "Your relay list has no address in it that Nodyn can use",
+            "It says which relays, or servers, to read notes from. Without one, Nodyn has \
+             nowhere to look.",
+        ),
+        Problem::Unavailable(Unavailable::SignInRelaysUnreachable) if !is_own => (
+            "Nodyn could not look for your relays",
+            "The relays you signed in with could not be reached, so Nodyn does not know yet \
+             which relays to read notes from. Check your network connection, then try again.",
+        ),
         Problem::Unreachable => (
             "Your relays could not be reached",
             "None of them answered, so Nodyn cannot tell whether you have any notes. Check your \
@@ -250,13 +284,15 @@ fn explain(problem: Problem) -> (&'static str, &'static str) {
     }
 }
 
-/// In place of the notes when the user has neither notes nor replies. `is_looking` is whether
+/// In place of the notes when there are neither notes nor replies. `is_looking` is whether
 /// some may still come.
 pub fn no_notes(reach: Reach<'_>, is_looking: bool) -> Element<'_, Message> {
     let content = match reach.checking.outcome() {
         _ if reach.checking.is_running() && !reach.checking.has_saved() => first_load(reach),
-        None => return looking(),
-        Some(_) if is_looking || reach.checking.is_running() => return looking(),
+        None => return looking(reach.checking.of()),
+        Some(_) if is_looking || reach.checking.is_running() => {
+            return looking(reach.checking.of());
+        }
         Some(outcome) => nothing_found(reach, outcome),
     };
     // A small window has no room for a long relay list.
@@ -269,8 +305,12 @@ pub fn no_notes(reach: Reach<'_>, is_looking: bool) -> Element<'_, Message> {
     .into()
 }
 
-fn looking<'a>() -> Element<'a, Message> {
-    widget::container(secondary("Looking for your notes…".into()))
+fn looking<'a>(of: NotesOf) -> Element<'a, Message> {
+    let text = match of {
+        NotesOf::User => "Looking for your notes…",
+        NotesOf::Followed => "Looking for notes by the people you follow…",
+    };
+    widget::container(secondary(text.into()))
         .padding(PADDING)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -284,7 +324,7 @@ fn secondary<'a>(text: String) -> widget::Text<'a, cosmic::Theme> {
 /// Each relay, until the first note arrives.
 fn first_load(reach: Reach<'_>) -> Element<'_, Message> {
     let mut rows = widget::Column::new();
-    for relay in asked(reach.relays) {
+    for relay in reach.checking.asked(reach.relays) {
         let progress = match reach.checking.progress(relay) {
             Progress::Connecting => "Connecting",
             Progress::Checking => "Checking",
@@ -300,15 +340,22 @@ fn first_load(reach: Reach<'_>) -> Element<'_, Message> {
             .push(secondary(progress.into()));
         rows = rows.push(row).push(widget::divider::horizontal::default());
     }
+    let what = match reach.checking.of() {
+        NotesOf::User => {
+            "You are signed in. Nodyn is collecting your notes and follow list from your relays, \
+             the servers that store them."
+        }
+        NotesOf::Followed => {
+            "Nodyn is collecting notes by the people you follow from your relays, the servers \
+             that store them."
+        }
+    };
     widget::Column::new()
         .spacing(16)
         .push(
-            widget::text(
-                "You are signed in. Nodyn is collecting your notes and follow list from your \
-                 relays, the servers that store them.",
-            )
-            .size(16)
-            .line_height(cosmic::iced::core::text::LineHeight::Absolute(24.0.into())),
+            widget::text(what)
+                .size(16)
+                .line_height(cosmic::iced::core::text::LineHeight::Absolute(24.0.into())),
         )
         .push(rows)
         .push(secondary(
@@ -323,6 +370,11 @@ fn nothing_found(reach: Reach<'_>, outcome: Outcome) -> Element<'_, Message> {
         relays: all,
         ..
     } = outcome;
+    let of = reach.checking.of();
+    let whose = match of {
+        NotesOf::User => "signed by your key",
+        NotesOf::Followed => "by the people you follow",
+    };
     let view_relays =
         || widget::button::standard("View your relays").on_press(Message::OpenAccount);
     let (heading, text, button) = match outcome.problem {
@@ -334,7 +386,7 @@ fn nothing_found(reach: Reach<'_>, outcome: Outcome) -> Element<'_, Message> {
             again(Message::RetryAll, reach.is_retrying()),
         ),
         Some(problem) => {
-            let (heading, text) = explain(problem);
+            let (heading, text) = explain(problem, of);
             let button = match problem {
                 Problem::NoWriteRelays => view_relays(),
                 _ => again(Message::Refresh, false),
@@ -344,11 +396,20 @@ fn nothing_found(reach: Reach<'_>, outcome: Outcome) -> Element<'_, Message> {
         None if answered < all => (
             "No notes found so far",
             format!(
-                "{answered} of your {} answered, without any notes signed by your key. There may \
-                 be some on the others.",
+                "{answered} of your {} answered, without any notes {whose}. There may be some on \
+                 the others.",
                 relays(all)
             ),
             again(Message::Refresh, false),
+        ),
+        None if of == NotesOf::Followed => (
+            "No notes in your feed yet",
+            format!(
+                "Nodyn checked {} and found no notes by the people you follow. They may post to \
+                 relays that are not in your list.",
+                relays(all)
+            ),
+            view_relays(),
         ),
         None => (
             "No notes on your relays yet",

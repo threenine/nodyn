@@ -22,9 +22,10 @@ use nodyn_core::sign_in_relays::SignInRelays;
 use nodyn_core::signer::{
     self, AuthUrlCallback, Check, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
 };
-use nodyn_core::store::Accounts;
+use nodyn_core::store::{Accounts, NotesOf};
 
 use crate::checking::Checking;
+use crate::feed::{self, Feed};
 use crate::followers::Followers;
 use crate::follows::Follows;
 use crate::notes::{NoteNumber, Notes, RowKey, Tab};
@@ -170,6 +171,7 @@ struct Reading {
     checking: Checking,
     people: People,
     notes: Notes,
+    feed: Feed,
     follows: Follows,
     followers: Followers,
 }
@@ -181,6 +183,7 @@ impl Reading {
         *self = Self {
             sign_in: self.sign_in + 1,
             notes: user.map(Notes::new).unwrap_or_default(),
+            feed: user.map(Feed::new).unwrap_or_default(),
             follows: user.map(Follows::new).unwrap_or_default(),
             ..Self::default()
         };
@@ -196,10 +199,12 @@ impl Reading {
                 self.reader = Some(reader);
                 self.ask_again();
             }
-            Update::LastChecked(time) => self.checking.checked_before(time),
+            Update::LastChecked(NotesOf::User, time) => self.checking.checked_before(time),
+            Update::LastChecked(NotesOf::Followed, time) => self.feed.checking.checked_before(time),
             Update::Unavailable(reason) => {
                 self.unavailable = Some(reason);
                 self.checking.unavailable(reason);
+                self.feed.checking.unavailable(reason);
                 self.follows.unavailable(reason);
                 self.followers.unavailable(Some(reason));
                 self.relays.clear();
@@ -212,6 +217,7 @@ impl Reading {
                 self.followers.unavailable(None);
                 if changed {
                     self.ask_again();
+                    self.feed.relays_changed(self.reader.as_ref());
                 }
             }
             Update::Relay(mut state) => {
@@ -227,28 +233,15 @@ impl Reading {
                         && state.connection == Connection::Connected
                     {
                         self.checking.connected(&state.address);
+                        self.feed.checking.connected(&state.address);
                     }
                     *relay = state;
                 }
             }
-            Update::Finished(request) => {
-                let checked = self
-                    .checking
-                    .finished(request, &self.relays, self.unavailable);
-                if let (Some(time), Some(reader)) = (checked, &self.reader) {
-                    reader.save_checked(time);
-                }
-                self.people.finished(request, self.reader.as_ref());
-                self.follows.finished(request);
-                self.notes.finished(request, self.reader.as_ref());
-                self.name_people();
-                // A name may be the last that was awaited.
-                if self.followers.finished(request) || !self.people.is_looking() {
-                    self.arrange_followers();
-                }
-            }
+            Update::Finished(request) => self.finished(request),
             Update::Saved { request, events } => {
                 self.checking.saved(request, &events);
+                self.feed.checking.saved(request, &events);
                 self.add(request, &events);
                 self.name_people();
                 // They come one after another when Nodyn starts, before the user has looked.
@@ -260,6 +253,7 @@ impl Reading {
             Update::Deleted(events) => {
                 self.people.delete(&events);
                 self.notes.delete(&events);
+                self.feed.delete(&events);
                 if self.follows.delete(&events) {
                     self.follows_changed();
                 }
@@ -273,7 +267,8 @@ impl Reading {
                 result,
                 oldest,
             } => {
-                self.checking.answered(request, relay, &result);
+                self.checking.answered(request, relay.clone(), &result);
+                self.feed.answered(request, relay, &result, oldest);
                 self.people.answered(request, result.is_ok());
                 self.follows.answered(request, result.is_ok());
                 self.notes.answered(request, &result, oldest);
@@ -293,6 +288,31 @@ impl Reading {
         self.check_if_due();
     }
 
+    /// Every relay has finished with a request.
+    fn finished(&mut self, request: RequestId) {
+        let checked = self
+            .checking
+            .finished(request, &self.relays, self.unavailable);
+        if let (Some(time), Some(reader)) = (checked, &self.reader) {
+            reader.save_checked(NotesOf::User, time);
+        }
+        let reader = self.reader.as_ref();
+        let checked = self
+            .feed
+            .finished(request, &self.relays, self.unavailable, reader);
+        if let (Some(time), Some(reader)) = (checked, reader) {
+            reader.save_checked(NotesOf::Followed, time);
+        }
+        self.people.finished(request, self.reader.as_ref());
+        self.follows.finished(request);
+        self.notes.finished(request, self.reader.as_ref());
+        self.name_people();
+        // A name may be the last that was awaited.
+        if self.followers.finished(request) || !self.people.is_looking() {
+            self.arrange_followers();
+        }
+    }
+
     fn add(&mut self, request: RequestId, events: &[Event]) {
         for event in events {
             self.people.add(request, event);
@@ -301,6 +321,7 @@ impl Reading {
             self.followers.untidy();
         }
         self.notes.add(events);
+        self.feed.add(events);
         // A search finds people by name.
         if self.notes.is_searching() {
             self.notes.changed();
@@ -319,6 +340,8 @@ impl Reading {
     /// The user's follow list is another one now.
     fn follows_changed(&mut self) {
         self.followers.listing.mark(self.follows.people().cloned());
+        self.feed
+            .follow(self.follows.people(), self.reader.as_ref());
         self.followers.untidy();
     }
 
@@ -331,7 +354,7 @@ impl Reading {
     fn listing(&mut self, view: View) -> &mut Listing {
         match view {
             View::Followers => &mut self.followers.listing,
-            View::Notes | View::Following => &mut self.follows.listing,
+            View::Feed | View::Notes | View::Following => &mut self.follows.listing,
         }
     }
 
@@ -357,10 +380,15 @@ impl Reading {
         self.show_people();
     }
 
-    /// Asks for the profiles of everyone the notes name, once each.
+    /// Asks for the profiles of everyone the notes name, once each. The feed has too many people
+    /// for that, so there it is only those near the view.
     fn name_people(&mut self) {
         let reader = self.reader.as_ref();
         self.people.show(reader, Place::Notes, self.notes.people());
+        if self.feed.is_open() {
+            self.people
+                .show(reader, Place::Feed, self.feed.people_near());
+        }
     }
 
     /// Asks for the newest of everything.
@@ -379,19 +407,29 @@ impl Reading {
     /// Asks for the newest events again, unless the last requests are still being answered. Tries
     /// again to reach any relay, or to find the relay list, if that did not work before.
     fn refresh(&mut self) {
-        if let Some(reader) = &self.reader
-            && !self.checking.is_running()
-        {
-            reader.reconnect();
-            // It is being looked for again.
-            self.unavailable = None;
+        let Some(reader) = &self.reader else { return };
+        let notes = !self.checking.is_running();
+        let feed = self.feed.is_open() && !self.feed.checking.is_running();
+        if !notes && !feed {
+            return;
+        }
+        reader.reconnect();
+        // It is being looked for again.
+        self.unavailable = None;
+        if feed {
+            self.feed.refresh(self.reader.as_ref());
+        }
+        if notes {
             self.ask_again();
         }
     }
 
     /// Checks without being asked if a relay that failed is back.
     fn check_if_due(&mut self) {
-        if self.checking.is_due(Instant::now()) {
+        let now = Instant::now();
+        // Both, so that neither is left to do the same again just after.
+        let (notes, feed) = (self.checking.is_due(now), self.feed.checking.is_due(now));
+        if notes || feed {
             self.refresh();
         }
     }
@@ -491,6 +529,8 @@ pub enum Message {
     SearchNotes(String),
     /// The last row of the notes in view.
     NotesSeen(usize),
+    /// The same in the feed.
+    FeedSeen(usize),
     ShowAll(NoteNumber),
     SearchPeople(View, String),
     FilterPeople(View, Filter),
@@ -640,6 +680,7 @@ impl cosmic::Application for App {
                 let Reading {
                     people,
                     notes,
+                    feed,
                     follows,
                     followers,
                     relays,
@@ -650,6 +691,7 @@ impl cosmic::Application for App {
                 let known = Known {
                     people,
                     notes,
+                    feed,
                     follows,
                     followers,
                     relays: UserRelays {
@@ -777,8 +819,12 @@ impl cosmic::Application for App {
                 let reading = &mut self.reading;
                 reading.follows.listing.open();
                 reading.followers.listing.open();
-                if view != View::Notes {
+                if view.lists_people() {
                     reading.listing(view).seen(0);
+                }
+                if view == View::Feed {
+                    reading.feed.open(reading.reader.as_ref());
+                    reading.name_people();
                 }
                 reading.followers.is_pointed_at = false;
                 reading.followers.arrange(&reading.follows, &reading.people);
@@ -799,16 +845,36 @@ impl cosmic::Application for App {
                 self.opener_note = Some(note);
             }
             Message::ShowTab(tab) => {
-                let Reading { reader, notes, .. } = &mut self.reading;
-                notes.show(tab);
-                notes.seen(0, reader.as_ref());
+                let Reading {
+                    reader,
+                    notes,
+                    feed,
+                    ..
+                } = &mut self.reading;
+                if self.home.view == View::Feed {
+                    feed.show(tab);
+                    feed.seen(0, reader.as_ref());
+                    self.reading.name_people();
+                } else {
+                    notes.show(tab);
+                    notes.seen(0, reader.as_ref());
+                }
             }
             Message::SearchNotes(query) => self.reading.notes.search(query),
             Message::NotesSeen(row) => {
                 let Reading { reader, notes, .. } = &mut self.reading;
                 notes.seen(row, reader.as_ref());
             }
-            Message::ShowAll(note) => self.reading.notes.show_all(note),
+            Message::FeedSeen(row) => {
+                let Reading { reader, feed, .. } = &mut self.reading;
+                feed.seen(row, reader.as_ref());
+                self.reading.name_people();
+            }
+            // Only one of them has a note with this number.
+            Message::ShowAll(note) => {
+                self.reading.notes.show_all(note);
+                self.reading.feed.show_all(note);
+            }
             Message::SearchPeople(view, query) => {
                 self.reading.listing(view).search(query);
                 self.reading.list_changed();
@@ -829,7 +895,8 @@ impl cosmic::Application for App {
                 self.reading.followers.is_pointed_at = is_pointed_at;
             }
             Message::CopyNote(note) => {
-                if let Some(text) = self.reading.notes.copy(note) {
+                let Reading { notes, feed, .. } = &mut self.reading;
+                if let Some(text) = notes.copy(note).or_else(|| feed.copy(note)) {
                     return cosmic::iced::clipboard::write(text);
                 }
             }
@@ -837,6 +904,7 @@ impl cosmic::Application for App {
             // The time zone may have changed too.
             Message::Minute => {
                 self.reading.notes.changed();
+                self.reading.feed.changed();
                 self.reading.check_if_due();
                 if self.home.panel == Some(Panel::Account) {
                     return self.check_signer();
@@ -862,7 +930,7 @@ impl App {
             people.open(reader.as_ref(), person);
         }
         self.selected_first = None;
-        if self.home.view != View::Notes {
+        if self.home.view.lists_people() {
             self.home.selected = Some(person);
         }
         self.open_panel(Panel::Profile(person), opener);
@@ -879,7 +947,7 @@ impl App {
             ..
         } = &mut self.reading;
         let listing = match self.home.view {
-            View::Notes => return,
+            View::Feed | View::Notes => return,
             View::Following => &follows.listing,
             View::Followers => &followers.listing,
         };
@@ -921,27 +989,31 @@ impl App {
         self.reading.followers.is_pointed_at = false;
         let Reading {
             notes,
+            feed,
             follows,
             followers,
             ..
         } = &self.reading;
         let in_note = self.opener_note.take();
-        let list = if self.home.view == View::Notes {
-            views::notes_list_id()
-        } else {
-            views::people_list_id()
+        let list = match self.home.view {
+            View::Feed => views::feed_list_id(),
+            View::Notes => views::notes_list_id(),
+            View::Following | View::Followers => views::people_list_id(),
         };
         // Focus can only return to a row that is in view.
         match (in_note, self.home.panel) {
+            (Some(note), _) if self.home.view == View::Feed => {
+                feed.scroll.reveal(feed::RowKey::Note(note));
+            }
             (Some(note), _) => notes.scroll.reveal(RowKey::Note(note)),
             (None, Some(Panel::Profile(person))) => match self.home.view {
                 View::Following => follows.listing.scroll.reveal(person),
                 View::Followers => followers.listing.scroll.reveal(person),
                 // The same person can be in both panels.
-                View::Notes if self.opener == Some(follower_row(person)) => {
+                View::Feed | View::Notes if self.opener == Some(follower_row(person)) => {
                     followers.listing.scroll_beside.reveal(person);
                 }
-                View::Notes => follows.listing.scroll_beside.reveal(person),
+                View::Feed | View::Notes => follows.listing.scroll_beside.reveal(person),
             },
             _ => {}
         }
@@ -1698,6 +1770,67 @@ mod tests {
         assert!(app.reading.follows.listing.everyone().is_empty());
         follow(&mut app, 2, &[person(1)]).await;
         assert!(app.reading.follows.listing.everyone().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_feed_is_asked_for_once_it_is_opened() {
+        let (_updates, reader) = people::tests::reader().await;
+        let mut app = signed_in();
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, Update::Started(reader)));
+        follow(&mut app, 1, &[person(1), user()]).await;
+        let theirs = people::tests::event(person(1), 1, 5, "Hello");
+        let saved = || Update::Saved {
+            request: *app.reading.checking.unfinished.iter().next().unwrap(),
+            events: vec![theirs.clone(), people::tests::event(user(), 1, 6, "Mine")],
+        };
+        let saved = saved();
+        let _ = app.update(Message::Reading(sign_in, saved));
+        // Nodyn opens on the user's own notes.
+        assert_eq!(app.home.view, View::Notes);
+        let _ = app.update(Message::Refresh);
+        assert!(!app.reading.feed.checking.is_running());
+        assert_eq!(app.reading.feed.rows().len(), 2, "a day and a note");
+
+        let _ = app.update(Message::Show(View::Feed));
+        let asked = app.reading.feed.checking.unfinished.clone();
+        assert_eq!(asked.len(), 1);
+        let _ = app.update(Message::Show(View::Notes));
+        let _ = app.update(Message::Show(View::Feed));
+        assert_eq!(app.reading.feed.checking.unfinished, asked);
+        // The feed can be refreshed while the user's own notes are still being checked.
+        for request in asked.clone() {
+            let _ = app.update(Message::Reading(sign_in, Update::Finished(request)));
+        }
+        let own = app.reading.checking.unfinished.clone();
+        let _ = app.update(Message::Refresh);
+        assert!(app.reading.feed.checking.is_running());
+        assert_eq!(app.reading.checking.unfinished, own);
+
+        app.reading.reset(None);
+        assert!(app.reading.feed.is_empty() && !app.reading.feed.is_open());
+    }
+
+    #[tokio::test]
+    async fn a_profile_opened_from_the_feed_closes_back_to_it() {
+        let mut app = signed_in();
+        follow(&mut app, 1, &[person(1)]).await;
+        let theirs = people::tests::event(person(1), 1, 5, "Hello");
+        app.reading.feed.add(&[theirs]);
+        let _ = app.update(Message::Show(View::Feed));
+        let number = app.reading.feed.note(0).note.number;
+        let id = widget::Id::new("author");
+        let _ = app.update(Message::OpenMention(person(1), id, number));
+        // Beside the feed or over it, but nobody is selected as in a list of people.
+        assert_eq!(app.home.panel, Some(Panel::Profile(person(1))));
+        assert_eq!(app.home.selected, None);
+        assert_eq!(app.update(Message::ClosePanel).units(), 1);
+        assert_eq!((app.home.view, app.home.panel), (View::Feed, None));
+        assert_eq!(copied(app.update(Message::CopyNote(number))), "Hello");
+        // Tabs are apart from those of the user's own notes.
+        let _ = app.update(Message::ShowTab(crate::notes::Tab::Replies));
+        assert_eq!(app.reading.feed.tab, crate::notes::Tab::Replies);
+        assert_eq!(app.reading.notes.tab, crate::notes::Tab::Notes);
     }
 
     async fn followed(app: &mut App, people: &[PersonKey]) {

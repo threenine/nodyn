@@ -28,6 +28,8 @@ const LATEST_DELETIONS: u16 = 100;
 pub enum Place {
     /// Those named in the user's notes.
     Notes,
+    /// Those who wrote the notes in view in the feed, or are named in them.
+    Feed,
     /// The Following panel beside the notes.
     SidePanel,
     /// The full list of people.

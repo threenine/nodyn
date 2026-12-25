@@ -23,7 +23,7 @@ use nostr::prelude::{Event as NostrEvent, PublicKey, RelayUrl, Tag};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::profile::PersonKey;
-use crate::store::Accounts;
+use crate::store::{Accounts, NotesOf};
 
 mod client;
 mod followers;
@@ -222,12 +222,14 @@ enum Ask {
     Events(Request),
     /// The user's own saved events of these kinds.
     Saved(Vec<u16>),
+    /// The saved notes by the people the user follows.
+    SavedFeed,
     /// Who follows the user.
     Followers,
     /// To try again whatever is not working.
     Reconnect,
     /// To save when notes were last looked for, as a Unix time.
-    SaveChecked(u64),
+    SaveChecked(NotesOf, u64),
 }
 
 /// Asks for events. Clones share one set of connections.
@@ -263,6 +265,16 @@ impl Reader {
         self.ask(Ask::Saved(kinds))
     }
 
+    /// Asks for the saved notes by the people in the user's newest saved follow list. Only the
+    /// newest are kept. No relay is asked, so [`Update::Saved`] and [`Update::Finished`] follow at
+    /// once.
+    ///
+    /// `None` if reading has stopped.
+    #[must_use = "the ID is needed to recognise the results"]
+    pub fn request_saved_feed(&self) -> Option<RequestId> {
+        self.ask(Ask::SavedFeed)
+    }
+
     /// Looks for people who follow the user. [`Update::Followers`] comes at once, with those
     /// already known, and again as others are found. [`Update::FollowerSearch`] says how far it
     /// has got, and [`Update::Finished`] comes last. It can take minutes, so ask once at a time.
@@ -281,10 +293,10 @@ impl Reader {
         let _ = self.ask(Ask::Reconnect);
     }
 
-    /// Saves when the user's notes were last looked for, as a Unix time. The next time reading
+    /// Saves when these notes were last looked for, as a Unix time. The next time reading
     /// starts, [`Update::LastChecked`] gives it back.
-    pub fn save_checked(&self, time: u64) {
-        let _ = self.ask(Ask::SaveChecked(time));
+    pub fn save_checked(&self, of: NotesOf, time: u64) {
+        let _ = self.ask(Ask::SaveChecked(of, time));
     }
 
     fn ask(&self, ask: Ask) -> Option<RequestId> {
@@ -301,9 +313,9 @@ impl Reader {
 pub enum Update {
     /// Always first. Requests made now are answered from the store without waiting.
     Started(Reader),
-    /// When the user's notes were last looked for before now, as a Unix time. Not sent if that is
-    /// not known.
-    LastChecked(u64),
+    /// When these notes were last looked for before now, as a Unix time. Not sent if that is not
+    /// known.
+    LastChecked(NotesOf, u64),
     /// Relays cannot be read. Requests are still answered from the store.
     Unavailable(Unavailable),
     /// The user's relays, in the order they are listed. Sent again if a newer list has

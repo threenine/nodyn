@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 
+use super::database::{FEED_NOTES, TIDY_EVERY};
 use super::*;
 use crate::profile::PersonKey;
 
@@ -173,6 +174,117 @@ async fn keeps_only_what_nodyn_needs() {
         assert_eq!(database.save(&event).await, Saved::NotKept, "{kind}");
     }
     assert_eq!(all(&mut database).await.len(), 6);
+}
+
+/// The user's follow list, with these people in it.
+fn follow_list(keys: &Keys, time: u64, people: &[&Keys]) -> Event {
+    let tags = people.iter().map(|keys| Tag::public_key(keys.public_key()));
+    event(keys, Kind::ContactList, time, tags.collect())
+}
+
+#[tokio::test]
+async fn notes_are_kept_only_while_their_author_is_followed() {
+    let f = Fixture::new();
+    let [friend, leaving, stranger] = [(); 3].map(|()| Keys::generate());
+    let mut database = f.open().await;
+    let own = note(&f.keys, 5);
+    database.save(&own).await;
+    // Nobody is followed yet.
+    let [first, second] = [note(&friend, 10), note(&leaving, 20)];
+    assert_eq!(database.save(&first).await, Saved::NotKept);
+
+    // Following yourself changes nothing.
+    let list = follow_list(&f.keys, 1, &[&friend, &leaving, &f.keys]);
+    database.save(&list).await;
+    let gone = deletion(&leaving, 30, &[&note(&leaving, 1)]);
+    for event in [&first, &second, &gone] {
+        assert_eq!(database.save(event).await, kept());
+    }
+    for event in [note(&stranger, 40), deletion(&stranger, 41, &[&first])] {
+        assert_eq!(database.save(&event).await, Saved::NotKept);
+    }
+    // Followed or not, nobody else's follow list or relay list.
+    for kind in [Kind::ContactList, Kind::RelayList] {
+        let event = event(&friend, kind, 50, vec![]);
+        assert_eq!(database.save(&event).await, Saved::NotKept);
+    }
+    assert_eq!(database.feed().await, [second.clone(), first.clone()]);
+    drop(database);
+
+    let mut database = f.open().await;
+    assert_eq!(database.feed().await, [second, first.clone()]);
+    let newer = follow_list(&f.keys, 2, &[&friend]);
+    database.save(&newer).await;
+    assert_eq!(
+        all(&mut database).await,
+        [first, own.clone(), newer.clone()]
+    );
+
+    // Without a list, nobody is followed.
+    let address = format!("3:{}:", f.keys.public_key());
+    let deletion = event(
+        &f.keys,
+        Kind::EventDeletion,
+        60,
+        vec![Tag::parse(["a".to_owned(), address]).unwrap()],
+    );
+    database.save(&deletion).await;
+    assert_eq!(all(&mut database).await, [deletion, own]);
+}
+
+#[tokio::test]
+async fn followed_people_can_delete_only_their_own_notes() {
+    let f = Fixture::new();
+    let [friend, other] = [(); 2].map(|()| Keys::generate());
+    let mut database = f.open().await;
+    database
+        .save(&follow_list(&f.keys, 1, &[&friend, &other]))
+        .await;
+    let [early, late] = [note(&friend, 10), note(&friend, 11)];
+    let (theirs, own) = (note(&other, 12), note(&f.keys, 13));
+    for event in [&early, &theirs, &own] {
+        database.save(event).await;
+    }
+    let deletion = deletion(&friend, 20, &[&early, &late, &theirs, &own]);
+    let deleted = vec![early.id];
+    assert_eq!(database.save(&deletion).await, Saved::Kept { deleted });
+    drop(database);
+    let mut database = f.open().await;
+    for event in [&early, &late] {
+        assert_eq!(database.save(event).await, Saved::Outdated);
+    }
+    assert_eq!(database.feed().await, [theirs]);
+}
+
+#[tokio::test]
+async fn only_the_newest_notes_in_the_feed_are_kept() {
+    let f = Fixture::new();
+    let friend = Keys::generate();
+    let mut database = f.open().await;
+    database.save(&follow_list(&f.keys, 1, &[&friend])).await;
+    let own: Vec<Event> = (1..=60).map(|time| note(&f.keys, time)).collect();
+    let old_deletion = deletion(&friend, 100, &[&note(&friend, 2)]);
+    for event in own.iter().chain([&old_deletion]) {
+        database.save(event).await;
+    }
+    // Oldest first, so that every one is saved before the limit is reached.
+    let limit = FEED_NOTES as u64;
+    let theirs: Vec<Event> = (1..=limit + 20).map(|n| note(&friend, 100 + n)).collect();
+    for event in &theirs {
+        database.save(event).await;
+        assert!(database.feed().await.len() <= FEED_NOTES + TIDY_EVERY);
+    }
+    database.tidy().await;
+    let newest: Vec<Event> = theirs.iter().rev().take(FEED_NOTES).cloned().collect();
+    assert_eq!(database.feed().await, newest);
+    // There is no use in saving an old one again.
+    assert_eq!(database.save(&theirs[0]).await, Saved::NotKept);
+    assert_eq!(database.save(&newest[0]).await, kept());
+    // The user's own events have no limit.
+    let mut everything = all(&mut database).await;
+    everything.retain(|event| event.pubkey == f.keys.public_key());
+    assert_eq!(everything.len(), own.len() + 1);
+    assert!(!all(&mut database).await.contains(&old_deletion));
 }
 
 #[tokio::test]

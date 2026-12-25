@@ -81,6 +81,7 @@ impl Window {
             person(0),
             &Link::Offline,
             Known {
+                feed: Box::leak(Box::default()),
                 people,
                 notes,
                 follows,

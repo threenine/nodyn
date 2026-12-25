@@ -64,6 +64,28 @@ pub fn person_row<'a>(
         .into()
 }
 
+/// A button for whoever wrote a note: their avatar and name, with `about` on the right.
+pub fn author<'a>(
+    person: Person<'_>,
+    about: String,
+    id: Id,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let content = widget::Row::new()
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .push(avatar(person.key, 36.0, person.own))
+        .push(one_line(widget::text::heading(person.name())))
+        .push(widget::text::body(about).class(theme::SECONDARY_TEXT));
+    button::custom(content)
+        .id(id)
+        .padding(4)
+        .width(Length::Fill)
+        .class(row_class(false))
+        .on_press(on_press)
+        .into()
+}
+
 /// Who someone is: avatar, name, NIP-05 identifier, description and public key. `copied` says
 /// so on the Copy button.
 pub fn profile_header(person: Person<'_>, copied: bool) -> Element<'_, Message> {

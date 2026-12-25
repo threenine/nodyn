@@ -31,6 +31,15 @@ pub(crate) use followers::{FollowList, Followers, Known, Searched};
 /// How long to wait for the reader to close its database before giving up on deleting it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Whose notes something is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NotesOf {
+    /// The signed-in user.
+    User,
+    /// The people they follow.
+    Followed,
+}
+
 /// The folder that holds one folder per account.
 ///
 /// Clones share a lock, so an account is never deleted while its database is open. Create

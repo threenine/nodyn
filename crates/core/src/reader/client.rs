@@ -163,6 +163,10 @@ impl Reading {
                 recorder.begin(id, saved_filter(self.user, &kinds));
                 recorder.record(Record::Asked { id, relays: 0 });
             }
+            Ask::SavedFeed => {
+                recorder.begin_feed(id);
+                recorder.record(Record::Asked { id, relays: 0 });
+            }
             Ask::Followers => {
                 recorder.begin_followers(id);
                 self.source.ask(id, Work::Followers(self.user), recorder);
@@ -172,7 +176,7 @@ impl Reading {
                 Source::Unavailable => self.source = Source::Unknown(Vec::new()),
                 Source::Unknown(_) => {}
             },
-            Ask::SaveChecked(time) => recorder.record(Record::Checked(time)),
+            Ask::SaveChecked(of, time) => recorder.record(Record::Checked(of, time)),
         }
     }
 

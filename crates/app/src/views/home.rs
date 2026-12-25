@@ -9,10 +9,11 @@ use nodyn_core::profile::PersonKey;
 
 use super::people::Summary;
 use super::{
-    List, Reach, Signer, UserRelays, account, notes, people, people_panel, profile, relation,
+    List, Reach, Signer, UserRelays, account, feed, notes, people, people_panel, profile, relation,
 };
 use crate::app::{Link, Message};
 use crate::checking::Checking;
+use crate::feed::Feed;
 use crate::followers::{Followers, Status};
 use crate::follows::{Follows, Nobody};
 use crate::notes::Notes;
@@ -32,6 +33,7 @@ const BOTTOM: f32 = 8.0;
 /// What the main area is for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum View {
+    Feed,
     #[default]
     Notes,
     Following,
@@ -42,6 +44,7 @@ impl View {
     /// Its name in the toolbar.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Feed => "Feed",
             Self::Notes => "Notes",
             Self::Following => "Following",
             Self::Followers => "Followers",
@@ -51,8 +54,13 @@ impl View {
     pub(super) fn heading(self) -> &'static str {
         match self {
             Self::Notes => "Your notes",
-            Self::Following | Self::Followers => self.name(),
+            Self::Feed | Self::Following | Self::Followers => self.name(),
         }
+    }
+
+    /// Whether it is a list of people, which has one of them selected.
+    pub fn lists_people(self) -> bool {
+        matches!(self, Self::Following | Self::Followers)
     }
 }
 
@@ -79,6 +87,7 @@ pub struct Home {
 pub struct Known<'a> {
     pub people: &'a People,
     pub notes: &'a Notes,
+    pub feed: &'a Feed,
     pub follows: &'a Follows,
     pub followers: &'a Followers,
     pub relays: UserRelays<'a>,
@@ -101,6 +110,7 @@ pub fn home<'a>(
         followers,
         relays,
         checking,
+        ..
     } = known;
     let reach = Reach {
         checking,
@@ -146,6 +156,7 @@ pub fn home<'a>(
             size.width - toolbar_width(wide) - GAP
         };
         let main_area = || match home.view {
+            View::Feed => card(feed_area(known, reach, main_width)),
             View::Notes => card(self::notes(notes, people, reach, main_width)),
             View::Following => {
                 let summary = about_following(follows);
@@ -192,6 +203,23 @@ pub fn home<'a>(
             .into()
     })
     .into()
+}
+
+fn feed_area<'a>(known: Known<'a>, reach: Reach<'a>, width: f32) -> Element<'a, Message> {
+    let Known {
+        people,
+        feed,
+        follows,
+        ..
+    } = known;
+    let reach = Reach {
+        checking: &feed.checking,
+        ..reach
+    };
+    // Someone who follows only themselves has an empty feed too.
+    let nobody =
+        (!feed.follows_anyone()).then(|| nobody(follows.nobody().unwrap_or(Nobody::Empty)));
+    self::feed(feed, people, nobody, reach, width)
 }
 
 fn open_panel<'a>(
