@@ -2,6 +2,7 @@
 
 mod app;
 mod checking;
+mod feed;
 mod followers;
 mod follows;
 mod notes;

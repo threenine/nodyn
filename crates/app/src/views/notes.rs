@@ -25,15 +25,6 @@ pub fn list_id() -> Id {
     Id::new("notes-list")
 }
 
-impl Tab {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Notes => "Notes",
-            Self::Replies => "Replies",
-        }
-    }
-}
-
 /// `width` is that of the whole main area.
 pub fn notes<'a>(
     notes: &'a Notes,

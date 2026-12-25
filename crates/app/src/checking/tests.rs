@@ -35,8 +35,13 @@ fn id(reader: &Reader) -> RequestId {
 
 /// A check that is still running, after these answers from the first relays.
 pub async fn running(relays: &[RelayState], answers: &[Answered]) -> Checking {
+    running_for(NotesOf::User, relays, answers).await
+}
+
+/// The same, for either list of notes.
+pub async fn running_for(of: NotesOf, relays: &[RelayState], answers: &[Answered]) -> Checking {
     let (_updates, reader) = reader().await;
-    let mut checking = Checking::default();
+    let mut checking = Checking::new(of);
     let notes = id(&reader);
     checking.start(Some(notes), [Some(id(&reader))]);
     for (relay, answer) in checking
@@ -206,4 +211,35 @@ async fn a_relay_that_comes_back_is_checked_at_most_once_a_minute() {
         checking.connected(&relay.address);
     }
     assert!(!checking.is_due(start));
+}
+
+#[tokio::test]
+async fn a_check_in_parts_needs_every_part_from_a_relay() {
+    let (_updates, reader) = reader().await;
+    let relays = write_relays(3);
+    let mut checking = Checking::new(NotesOf::Followed);
+    checking.start_in_parts(2);
+    let parts = [id(&reader), id(&reader)];
+    let timed_out = || Err(RelayFailure::TimedOut);
+    for (part, answers) in parts
+        .into_iter()
+        .zip([[Ok(1), Ok(1), timed_out()], [Ok(0), timed_out(), Ok(0)]])
+    {
+        checking.sent(Some(part));
+        for (relay, answer) in relays.iter().zip(&answers) {
+            checking.answered(part, relay.address.clone(), answer);
+        }
+        // One that has answered only the first is not done yet.
+        if part == parts[0] {
+            assert_eq!(checking.progress(&relays[0]), Progress::Checking);
+            assert_eq!(checking.finished(part, &relays, None), None);
+            assert!(checking.is_running() && checking.outcome().is_none());
+        }
+    }
+    assert_eq!(checking.progress(&relays[0]), Progress::Checked);
+    assert_eq!(checking.progress(&relays[1]), Progress::Silent);
+    assert!(checking.finished(parts[1], &relays, None).is_some());
+    let outcome = checking.outcome().unwrap();
+    assert_eq!((outcome.answered, outcome.relays), (1, 3));
+    assert_eq!(outcome.problem, None);
 }

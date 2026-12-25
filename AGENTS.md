@@ -43,13 +43,21 @@ architecture or branch work.
   mark a NIP-05 identifier as verified.
 - Text other people wrote goes through `nodyn_core::profile` (`Profile` or `note_text`) before it
   is shown. Changing `profile/avatar.rs` gives everyone a new avatar.
-- The user's own notes go through `nodyn_core::notes`, which splits a note into text, people,
-  links and pictures. Text is cleaned first, then split, then shortened, so a cut never makes a
-  different link. Links are found there, not with the Nostr library's finder, which can shorten
+- Notes, the user's own and those in the feed, go through `nodyn_core::notes`, which splits a note
+  into text, people, links and pictures. Text is cleaned first, then split, then shortened, so a
+  cut never makes a different link. Links are found there, not with the Nostr library's finder, which can shorten
   an address into one that goes elsewhere. Only `http` and `https` count, the whole address is
   shown, and the address opened is the one shown.
 - The user's follow list goes through `nodyn_core::follows`. The relay addresses in it are never
   contacted.
+- The feed (`feed.rs` in the app) shows notes by the people in the user's follow list, never the
+  user's own. Relays are asked for it only once the user has opened it in this sign-in. People are
+  asked about 500 at a time, because many relays refuse a message over 128 KB, and at most two
+  requests are in progress. Each group of 500 has its own place to page back from.
+- Never say that the feed has everything: the people in it may write to relays that are not in the
+  user's list.
+- What Notes and Feed share is in `notes/note.rs`, `notes/paging.rs` and `views/note.rs`. Notes in
+  the feed are numbered from `1 << 32`, so a number means one note in the whole window.
 - Followers are found by `Reader::find_followers` (`reader/followers.rs`). Each follow list is tens
   of kilobytes, so it is reduced to its author, date, ID and whether the user is in it as soon as
   it arrives. Never pass on, save or show the rest of someone else's follow list. A relay is
@@ -74,15 +82,19 @@ architecture or branch work.
   (`Checking::is_due`). A relay that refused is not a reason to.
 - `checking.rs` in the app knows how each check went, and `views/checking.rs` holds everything the
   window says about it and about reaching the signer. Take new wording from there, so no two places
-  disagree. Only the relays the user writes to count, because no other is asked for their notes.
+  disagree. For the user's own notes only the relays the user writes to count, because no other is
+  asked for them. The feed has a check of its own, for which every relay in the list counts.
   Never say "up to date" unless every one of them answered.
 - `nodyn_core::store` keeps the user's events in
   `~/.local/share/io.threenine.Nodyn/accounts/<public key>/events.sqlite3`. Only the reader's
   recorder task opens it, and only `Accounts::remove_all_except` deletes it, after it is closed.
   `followers.sqlite3` beside it, with the same rules, says who follows the user.
-  `checked` beside it holds the time of the last check that a relay answered.
-  It holds the user's own kinds 0, 1, 3, 5 and 10002 and other people's kind 0, and never a
-  secret. Add a kind in `Database::keeps` only when a view needs it.
+  `checked` beside it holds the time of the last check that a relay answered, and `feed-checked`
+  the same for the feed.
+  It holds the user's own kinds 0, 1, 3, 5 and 10002, other people's kind 0, and kinds 1 and 5 by
+  the people the user follows, and never a secret. Add a kind in `Database::keeps` only when a view needs it.
+- Of the notes by followed people, only the newest 5,000 are kept (`FEED_NOTES`), and none by
+  people the user no longer follows. `Database::tidy` removes the others.
 - Nodyn applies deletions (NIP-09) itself, in `store/database.rs`. Leave `nostr-sqlite`'s own
   handling off: it lets a deleted note back in if the deletion arrived first.
 - libcosmic is pinned by `rev` in the root `Cargo.toml`. Bump it in its own pull request, never

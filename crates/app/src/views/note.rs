@@ -7,7 +7,7 @@ use cosmic::widget::{self, Id};
 use nodyn_core::notes::{Link, Part};
 
 use crate::app::Message;
-use crate::notes::{Note, NoteNumber, name_of, picture_text};
+use crate::notes::{Note, NoteNumber, Tab, name_of, picture_text};
 use crate::people::People;
 use crate::theme::{self, colours};
 use crate::widgets::{NoteText, filled, one_line, quiet_button};
@@ -16,6 +16,15 @@ use crate::widgets::{NoteText, filled, one_line, quiet_button};
 const PICTURE_ONE_LINE: f32 = 420.0;
 /// About 62 letters. Longer lines are hard to follow.
 const TEXT_WIDTH: f32 = 540.0;
+
+impl Tab {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Notes => "Notes",
+            Self::Replies => "Replies",
+        }
+    }
+}
 
 fn secondary<'a>(text: String) -> widget::Text<'a, cosmic::Theme> {
     widget::text::body(text).class(theme::SECONDARY_TEXT)
