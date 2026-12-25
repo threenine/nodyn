@@ -1,6 +1,6 @@
 //! One account's database, on top of `nostr-sqlite`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::DirBuilder;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -13,16 +13,29 @@ use nostr_sqlite::store::NostrSqlite;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tokio::sync::OwnedMutexGuard;
 
-use super::{Accounts, remove_database};
+use super::{Accounts, NotesOf, remove_database};
 
 const FILE_NAME: &str = "events.sqlite3";
-/// Holds the Unix time when notes were last looked for.
-const CHECKED_FILE: &str = "checked";
+
+/// The most notes to keep by the people the user follows. The user's own have no limit.
+pub(super) const FEED_NOTES: usize = if cfg!(test) { 50 } else { 5000 };
+/// The most deletions to keep by those people.
+const FEED_DELETIONS: usize = FEED_NOTES;
+/// How many are saved between checks of those limits.
+pub(super) const TIDY_EVERY: usize = FEED_NOTES / 10;
 
 /// How many event IDs to put in one query. `SQLite` limits how many values one can hold.
 const IDS_PER_QUERY: usize = 500;
 
-/// The signed-in user's saved events.
+/// Holds the Unix time when notes were last looked for.
+fn checked_file(of: NotesOf) -> &'static str {
+    match of {
+        NotesOf::User => "checked",
+        NotesOf::Followed => "feed-checked",
+    }
+}
+
+/// The signed-in user's saved events, and the newest notes by the people they follow.
 ///
 /// Used by one task only, which owns it and drops it when it has finished. That closes the
 /// file, and lets [`Accounts::remove_all_except`] go ahead.
@@ -37,6 +50,12 @@ pub(crate) struct Database {
     /// `None` while the events are only in memory.
     folder: Option<PathBuf>,
     user: PublicKey,
+    /// Everyone in the user's newest saved follow list, apart from the user.
+    followed: HashSet<PublicKey>,
+    /// How many of their events have been saved since the limit was last checked.
+    untidied: usize,
+    /// Notes by them from before this are over the limit, so there is no use in saving them.
+    too_old: Option<Timestamp>,
     _open: OwnedMutexGuard<()>,
 }
 
@@ -59,6 +78,9 @@ impl Database {
             events: None,
             folder: accounts.folder.as_ref().map(|f| f.join(user.to_hex())),
             user,
+            followed: HashSet::new(),
+            untidied: 0,
+            too_old: None,
             _open: open,
         };
         if let Err(error) = database.open_file().await
@@ -67,6 +89,7 @@ impl Database {
             // The file may be fine, so leave it for the next run.
             database.keep_in_memory(&error.to_string()).await;
         }
+        database.followed = database.find_followed().await;
         database
     }
 
@@ -80,6 +103,22 @@ impl Database {
         if !self.keeps(event) {
             return Saved::NotKept;
         }
+        let saved = self.save_kept(event).await;
+        if let Saved::Kept { deleted } = &saved {
+            let is_own = event.pubkey == self.user;
+            if is_own && (event.kind == Kind::ContactList || !deleted.is_empty()) {
+                self.follow_list_changed().await;
+            } else if !is_own && event.kind != Kind::Metadata {
+                self.untidied += 1;
+                if self.untidied >= TIDY_EVERY {
+                    self.tidy().await;
+                }
+            }
+        }
+        saved
+    }
+
+    async fn save_kept(&mut self, event: &Event) -> Saved {
         match self.try_save(event).await {
             Ok(saved) => saved,
             Err(error) => {
@@ -117,31 +156,113 @@ impl Database {
         self.find(filter.limit(1)).await.into_iter().next()
     }
 
+    /// The saved notes by the people the user follows, newest first.
+    pub async fn feed(&mut self) -> Vec<Event> {
+        let filter = Filter::new().kind(Kind::TextNote);
+        // Like the limit in `tidy`, which may not have been checked for a while.
+        let most = FEED_NOTES + TIDY_EVERY;
+        self.find(filter.authors(self.followed.iter().copied()).limit(most))
+            .await
+    }
+
+    /// Everyone in the user's newest saved follow list, apart from the user.
+    async fn find_followed(&mut self) -> HashSet<PublicKey> {
+        let filter = Filter::new().author(self.user).kind(Kind::ContactList);
+        let list = self.find(filter.limit(1)).await.into_iter().next();
+        let mut people: HashSet<PublicKey> = list
+            .iter()
+            .flat_map(|list| list.tags.public_keys())
+            .collect();
+        people.remove(&self.user);
+        people
+    }
+
+    /// Forgets the notes of those who are no longer followed.
+    async fn follow_list_changed(&mut self) {
+        let followed = self.find_followed().await;
+        if followed != self.followed {
+            self.followed = followed;
+            // There may be room for older ones now.
+            self.too_old = None;
+            self.tidy().await;
+        }
+    }
+
+    /// Removes notes and deletions by people who are not followed, and the oldest over the limit.
+    pub async fn tidy(&mut self) {
+        self.untidied = 0;
+        if let Err(error) = self.try_tidy().await
+            && !self.recover(&error).await
+        {
+            eprintln!("nodyn: could not remove old notes: {error}");
+        }
+    }
+
+    async fn try_tidy(&mut self) -> Result<(), Error> {
+        let mut unwanted: Vec<EventId> = Vec::new();
+        for (kind, most) in [
+            (Kind::TextNote, FEED_NOTES),
+            (Kind::EventDeletion, FEED_DELETIONS),
+        ] {
+            let filter = Filter::new().kind(kind).limit(u32::MAX as usize);
+            let (mut kept, mut oldest) = (0, None);
+            // Newest first.
+            for event in self.query(filter).await? {
+                if event.pubkey == self.user {
+                    continue;
+                }
+                // Any note from before then has gone, so nothing is left to delete.
+                let is_too_old = kind == Kind::EventDeletion
+                    && self.too_old.is_some_and(|time| event.created_at < time);
+                if kept < most && !is_too_old && self.followed.contains(&event.pubkey) {
+                    kept += 1;
+                    oldest = Some(event.created_at);
+                } else {
+                    unwanted.push(event.id);
+                }
+            }
+            if kind == Kind::TextNote && kept == most {
+                self.too_old = oldest;
+            }
+        }
+        if let Some(events) = &self.events {
+            for ids in unwanted.chunks(IDS_PER_QUERY) {
+                events
+                    .delete(Filter::new().ids(ids.iter().copied()))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// When notes were last looked for, as a Unix time. `None` if that is not known.
-    pub async fn last_checked(&self) -> Option<u64> {
-        let file = self.folder.as_ref()?.join(CHECKED_FILE);
+    pub async fn last_checked(&self, of: NotesOf) -> Option<u64> {
+        let file = self.folder.as_ref()?.join(checked_file(of));
         let time = tokio::fs::read_to_string(file).await.ok()?;
         let time: u64 = time.trim().parse().ok()?;
         // A time in the future means the clock was wrong.
         (time <= Timestamp::now().as_secs()).then_some(time)
     }
 
-    pub async fn save_checked(&self, time: u64) {
+    pub async fn save_checked(&self, of: NotesOf, time: u64) {
         let Some(folder) = &self.folder else { return };
-        if let Err(error) = tokio::fs::write(folder.join(CHECKED_FILE), time.to_string()).await {
+        if let Err(error) = tokio::fs::write(folder.join(checked_file(of)), time.to_string()).await {
             eprintln!("nodyn: could not save when notes were last looked for: {error}");
         }
     }
 
     /// The user's own profile, notes, follow list, deletions and relay list, and anyone's
-    /// profile. Not other people's follow lists: they are large, and there is one per
-    /// follower.
+    /// profile. Also notes and deletions by the people the user follows. Not other people's
+    /// follow lists: they are large, and there is one per follower.
     fn keeps(&self, event: &Event) -> bool {
         match event.kind {
             Kind::Metadata => true,
-            Kind::TextNote | Kind::ContactList | Kind::EventDeletion | Kind::RelayList => {
+            Kind::TextNote | Kind::EventDeletion => {
                 event.pubkey == self.user
+                    || self.followed.contains(&event.pubkey)
+                        && self.too_old.is_none_or(|time| event.created_at >= time)
             }
+            Kind::ContactList | Kind::RelayList => event.pubkey == self.user,
             _ => false,
         }
     }

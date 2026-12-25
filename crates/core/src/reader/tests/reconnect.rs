@@ -155,7 +155,7 @@ async fn when_notes_were_last_looked_for_is_kept_until_sign_out() {
     /// What reading reports before anything about relays.
     async fn last_checked(updates: &mut Updates) -> Option<u64> {
         match next(updates).await {
-            Update::LastChecked(time) => Some(time),
+            Update::LastChecked(NotesOf::User, time) => Some(time),
             Update::Unavailable(_) => None,
             other => panic!("unexpected {other:?}"),
         }
@@ -166,14 +166,21 @@ async fn when_notes_were_last_looked_for_is_kept_until_sign_out() {
     let accounts = Accounts::at(folder.path());
     let (mut updates, reader) = start_with(&keys, &[], &accounts).await;
     assert_eq!(last_checked(&mut updates).await, None);
-    reader.save_checked(1_798_000_000);
+    reader.save_checked(NotesOf::User, 1_798_000_000);
+    reader.save_checked(NotesOf::Followed, 1_798_000_001);
     ask(&mut updates, &reader).await;
     drop((updates, reader));
 
     let (mut updates, reader) = start_with(&keys, &[], &accounts).await;
     assert_eq!(last_checked(&mut updates).await, Some(1_798_000_000));
+    let feed = next(&mut updates).await;
+    assert!(matches!(
+        feed,
+        Update::LastChecked(NotesOf::Followed, 1_798_000_001)
+    ));
     // A time still to come means the clock was wrong.
-    reader.save_checked(u64::MAX);
+    reader.save_checked(NotesOf::User, u64::MAX);
+    reader.save_checked(NotesOf::Followed, u64::MAX);
     ask(&mut updates, &reader).await;
     drop((updates, reader));
 

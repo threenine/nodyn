@@ -22,7 +22,7 @@ use nodyn_core::sign_in_relays::SignInRelays;
 use nodyn_core::signer::{
     self, AuthUrlCallback, Check, NostrConnectRequest, RemoteSigner, SignInError, SignedIn,
 };
-use nodyn_core::store::Accounts;
+use nodyn_core::store::{Accounts, NotesOf};
 
 use crate::checking::Checking;
 use crate::followers::Followers;
@@ -196,7 +196,8 @@ impl Reading {
                 self.reader = Some(reader);
                 self.ask_again();
             }
-            Update::LastChecked(time) => self.checking.checked_before(time),
+            Update::LastChecked(NotesOf::User, time) => self.checking.checked_before(time),
+            Update::LastChecked(NotesOf::Followed, _) => {}
             Update::Unavailable(reason) => {
                 self.unavailable = Some(reason);
                 self.checking.unavailable(reason);
@@ -236,7 +237,7 @@ impl Reading {
                     .checking
                     .finished(request, &self.relays, self.unavailable);
                 if let (Some(time), Some(reader)) = (checked, &self.reader) {
-                    reader.save_checked(time);
+                    reader.save_checked(NotesOf::User, time);
                 }
                 self.people.finished(request, self.reader.as_ref());
                 self.follows.finished(request);

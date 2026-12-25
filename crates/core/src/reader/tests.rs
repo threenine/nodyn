@@ -419,6 +419,38 @@ async fn a_sign_in_relay_in_the_list_is_kept() {
 }
 
 #[tokio::test]
+async fn the_saved_feed_contacts_no_relay() {
+    let [keys, friend, stranger] = [(); 3].map(|()| Keys::generate());
+    let follows = EventBuilder::new(Kind::ContactList, "")
+        .tag(Tag::public_key(friend.public_key()))
+        .finalize(&keys)
+        .unwrap();
+    let theirs = note(&friend, "from a friend");
+    let events = vec![follows, theirs.clone(), note(&stranger, "from a stranger")];
+    let relay = TestRelay::start(Script::Store(Arc::new(Mutex::new(events)), 100)).await;
+    let sign_in = sign_in_relay(&keys, &[(&relay, "")]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let accounts = Accounts::at(folder.path());
+
+    let (mut updates, reader) = start_with(&keys, &[&sign_in.url], &accounts).await;
+    let list = Request {
+        kinds: vec![3],
+        ..notes(About::FromUser)
+    };
+    let id = reader.request(list).unwrap();
+    finish(&mut updates, id).await;
+    let everyone = [&friend, &stranger].map(|k| PersonKey::from_nostr(k.public_key()));
+    let id = reader.request(notes(About::FromPeople(everyone.to_vec())));
+    assert_eq!(finish(&mut updates, id.unwrap()).await.events.len(), 2);
+    let asked = relay.filters().len();
+    let id = reader.request_saved_feed().unwrap();
+    let answer = finish(&mut updates, id).await;
+    assert_eq!(answer.saved, Some(vec![Event::from_nostr(theirs)]));
+    assert!(answer.relays.is_empty());
+    assert_eq!(relay.filters().len(), asked);
+}
+
+#[tokio::test]
 async fn no_list_is_not_the_same_as_no_answer() {
     let keys = Keys::generate();
     let empty = TestRelay::start(Script::Answer(vec![])).await;
