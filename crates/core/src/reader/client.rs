@@ -18,7 +18,7 @@ use nostr_sdk::error::Error;
 use nostr_sdk::policy::{AdmitPolicy, AdmitStatus};
 use nostr_sdk::relay::{Relay, RelayCapabilities, RelayNotification, RelayStatus};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -27,8 +27,9 @@ use super::recorder::{Record, Recorder};
 use super::relay_list::Choice;
 use super::{
     About, Ask, Connection, Reader, ReaderSettings, RelayAddress, RelayFailure, RelayRole,
-    RelayState, Request, RequestId, Unavailable, Update, relay_list,
+    RelayState, Request, RequestId, Unavailable, Update, picture, relay_list,
 };
+use crate::picture::Network;
 use crate::profile::PersonKey;
 use crate::store::{Accounts, FollowList};
 
@@ -61,6 +62,7 @@ pub(super) fn read(
     settings: ReaderSettings,
     accounts: Accounts,
     timeouts: Timeouts,
+    network: Network,
 ) -> impl Stream<Item = Update> + Send + 'static {
     // Wrapped so that nothing is spawned until the stream is polled, inside the runtime.
     stream::once(async move {
@@ -68,7 +70,7 @@ pub(super) fn read(
         // what can wait here.
         let (updates, receiver) = mpsc::unbounded_channel();
         let mut tasks = JoinSet::new();
-        tasks.spawn(run(settings, accounts, timeouts, updates));
+        tasks.spawn(run(settings, accounts, timeouts, network, updates));
         // Dropping the stream drops `tasks`, which aborts `run` and everything it owns.
         stream::unfold((receiver, tasks), |(mut receiver, tasks)| async move {
             let update = receiver.recv().await?;
@@ -82,6 +84,7 @@ async fn run(
     settings: ReaderSettings,
     accounts: Accounts,
     timeouts: Timeouts,
+    network: Network,
     updates: UnboundedSender<Update>,
 ) {
     let (sender, mut requests) = mpsc::unbounded_channel();
@@ -94,7 +97,16 @@ async fn run(
         let _ = updates.send(Update::Unavailable(Unavailable::NoRelayList));
         return;
     };
-    let (recorder, saved) = Recorder::start(accounts, user, updates).await;
+    let (recorder, saved, wanted) = Recorder::start(accounts, user, updates).await;
+    let retry_picture = Arc::new(Notify::new());
+    // Stopped with this task.
+    let mut pictures = JoinSet::new();
+    pictures.spawn(picture::download(
+        network,
+        wanted,
+        retry_picture.clone(),
+        recorder.records.clone(),
+    ));
 
     let saved_relays = saved.as_ref().map(relay_list::parse).unwrap_or_default();
     let source = if saved_relays.is_empty() {
@@ -125,6 +137,9 @@ async fn run(
             Some((id, ask)) = requests.recv() => {
                 let reconnect = matches!(ask, Ask::Reconnect);
                 reading.ask(id, ask).await;
+                if reconnect {
+                    retry_picture.notify_one();
+                }
                 if reconnect && lookup.is_none() && reading.needs_lookup() {
                     lookup = Some(find(reading.source.relays()));
                 }

@@ -32,6 +32,7 @@ const FOLLOWING: Home = Home {
 struct Window {
     home: Home,
     people: People,
+    picture: Option<Handle>,
     notes: Notes,
     follows: Follows,
     followers: Followers,
@@ -46,6 +47,7 @@ impl Window {
         Self {
             home,
             people: People::default(),
+            picture: None,
             notes: Notes::new(person(0)),
             follows: following(person(0), &oldest_first),
             followers: Followers::default(),
@@ -70,6 +72,7 @@ impl Window {
         let Self {
             home: state,
             people,
+            picture,
             notes,
             follows,
             followers,
@@ -83,6 +86,7 @@ impl Window {
             Known {
                 feed: Box::leak(Box::default()),
                 people,
+                picture: picture.as_ref(),
                 notes,
                 follows,
                 followers,
@@ -561,4 +565,51 @@ async fn a_refresh_shows_in_place_of_the_count() {
                     this computer.";
         assert!(window.shows(&mut screen, both));
     }
+}
+
+const MAGENTA: [u8; 3] = [255, 0, 255];
+
+#[test]
+fn the_users_picture_shows_wherever_they_do_and_for_nobody_else() {
+    let side = nodyn_core::picture::Picture::SIZE;
+    let plain = [255, 0, 255, 255].repeat(256 * 256);
+    let mut window = Window::new(Home::default(), 3);
+    // Someone can follow themselves.
+    let everyone: Vec<_> = (0..=3).map(person).collect();
+    window.follows = following(person(0), &everyone);
+    window.picture = Some(Handle::from_rgba(side, side, plain));
+    let mut screen = Screen::new(WIDE);
+    let with = |view, panel| Home {
+        view,
+        panel,
+        ..Home::default()
+    };
+    for (home, sizes) in [
+        // The toolbar, and the panel with the list.
+        (with(View::Notes, None), &[32, 36][..]),
+        (with(View::Following, None), &[32, 36, 36]),
+        (with(View::Notes, Some(Panel::Account)), &[32, 72]),
+        (
+            with(View::Notes, Some(Panel::Profile(person(0)))),
+            &[32, 72],
+        ),
+        // Somebody else.
+        (with(View::Notes, Some(Panel::Profile(person(1)))), &[32]),
+    ] {
+        window.home = home;
+        // This one still has its corners, so it fills each avatar's square.
+        let expected: usize = sizes.iter().map(|size| size * size).sum();
+        assert_eq!(
+            screen.count_pixels(window.view(), MAGENTA),
+            expected,
+            "{home:?}"
+        );
+    }
+
+    // The dots are back once there is none.
+    let picture = window.picture.take();
+    window.home = with(View::Following, None);
+    assert_eq!(screen.count_pixels(window.view(), MAGENTA), 0);
+    window.picture = picture;
+    assert!(screen.count_pixels(window.view(), MAGENTA) > 0);
 }

@@ -1,5 +1,6 @@
 //! Lists of people: the full one, and the panel beside the notes.
 
+use cosmic::iced::core::image::Handle;
 use cosmic::iced::{Alignment, Length};
 use cosmic::prelude::*;
 use cosmic::widget::{self, Id};
@@ -10,7 +11,7 @@ use super::{Below, Reach, View};
 use crate::app::Message;
 use crate::people::{Filter, Listing, People};
 use crate::theme;
-use crate::widgets::{LongList, Person, person_row, tabs};
+use crate::widgets::{LongList, Person, Whose, person_row, tabs};
 
 const PADDING: u16 = 24;
 /// The narrowest main area with the count beside the heading.
@@ -36,6 +37,8 @@ pub struct List<'a> {
     pub people: &'a People,
     /// The signed-in user, who can be in it too.
     pub user: PersonKey,
+    /// The user's own.
+    pub picture: Option<&'a Handle>,
 }
 
 /// What is said about a whole list.
@@ -60,7 +63,11 @@ impl<'a> List<'a> {
         Person {
             key,
             profile: self.people.profile(key),
-            own: key == self.user,
+            whose: if key == self.user {
+                Whose::User(self.picture)
+            } else {
+                Whose::SomeoneElse
+            },
         }
     }
 

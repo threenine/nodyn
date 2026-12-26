@@ -14,7 +14,7 @@ use crate::feed::{Feed, FeedNote, Row};
 use crate::notes::{Answers, Tab, name_of};
 use crate::people::People;
 use crate::theme;
-use crate::widgets::{LongList, Person, author, tabs};
+use crate::widgets::{LongList, Person, Whose, author, tabs};
 
 const PADDING: u16 = 24;
 /// The author's button has space of its own inside its edges, so that the avatar lines up with
@@ -175,7 +175,8 @@ fn note_view<'a>(
     let person = Person {
         key: *key,
         profile: people.profile(*key),
-        own: false,
+        // The user's own notes are not in the feed.
+        whose: Whose::SomeoneElse,
     };
     let id = Id::new(format!("note-{}-author", note.number));
     let open = Message::OpenMention(*key, id.clone(), note.number);

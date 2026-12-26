@@ -5,14 +5,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nostr::prelude::{Event as NostrEvent, EventId, Filter, PublicKey};
+use nostr::prelude::{Event as NostrEvent, EventId, Filter, Kind, PublicKey};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::followers::Lists;
 use super::{
     Event, Follower, FollowerSearch, RelayFailure, RelayState, RequestId, Unavailable, Update,
 };
+use crate::picture::{Address, Picture};
 use crate::profile::PersonKey;
 use crate::store::{Accounts, Database, Followers, Known, NotesOf, Saved, Searched};
 
@@ -49,6 +50,8 @@ pub(super) enum Record {
     FollowersDone(RequestId),
     /// When notes were last looked for, to save.
     Checked(NotesOf, u64),
+    /// The user's picture has been downloaded from here.
+    Picture { address: Address, picture: Picture },
     /// A newer relay list to save.
     RelayList(Box<NostrEvent>),
     /// Reading starts on these relays. Relays asked before now will not answer.
@@ -74,15 +77,17 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    /// Starts the recorder, and returns it with the user's saved relay list.
+    /// Starts the recorder. Returns it with the user's saved relay list, and where the picture is
+    /// that has to be downloaded, if there is one. That changes with the user's profile.
     pub async fn start(
         accounts: Accounts,
         user: PublicKey,
         updates: UnboundedSender<Update>,
-    ) -> (Self, Option<NostrEvent>) {
+    ) -> (Self, Option<NostrEvent>, watch::Receiver<Option<Address>>) {
         let (begins, begins_receiver) = mpsc::unbounded_channel();
         let (records, records_receiver) = mpsc::unbounded_channel();
         let (list_sender, list) = oneshot::channel();
+        let (wanted_picture, wanted) = watch::channel(None);
         // Not aborted with the reader. It ends by itself after the step it is on, so the
         // database is never deleted while SQLite is still using it.
         tokio::spawn(async move {
@@ -95,14 +100,23 @@ impl Recorder {
             let _ = list_sender.send(database.relay_list().await);
             let followers = Followers::open(database.folder()).await;
             let mut recording = Recording {
+                user,
+                picture_address: None,
+                has_picture: false,
+                wanted_picture,
                 followers,
                 database,
                 updates,
                 requests: HashMap::new(),
             };
+            recording.start_picture().await;
             recording.run(begins_receiver, records_receiver).await;
         });
-        (Self { begins, records }, list.await.unwrap_or_default())
+        (
+            Self { begins, records },
+            list.await.unwrap_or_default(),
+            wanted,
+        )
     }
 
     /// Answers a request from the store. Relays are asked separately.
@@ -136,6 +150,13 @@ struct InProgress {
 }
 
 struct Recording {
+    user: PublicKey,
+    /// Where the user's picture is, by their newest profile.
+    picture_address: Option<Address>,
+    /// Whether the app has been sent one from there.
+    has_picture: bool,
+    /// The same address if it has to be downloaded from.
+    wanted_picture: watch::Sender<Option<Address>>,
     // Dropped before the database, whose lock lets the folder be deleted.
     followers: Followers,
     database: Database,
@@ -183,6 +204,35 @@ impl Recording {
     fn send(&self, update: Update) {
         // Fails only once the app has stopped reading, which ends `run`.
         let _ = self.updates.send(update);
+    }
+
+    /// Sends the saved picture. Has it downloaded if there is none, or if it is an old one.
+    async fn start_picture(&mut self) {
+        self.picture_address = self.database.picture_address().await;
+        let address = self.picture_address.as_ref();
+        let saved = self.database.picture(address).await;
+        if saved.as_ref().is_none_or(|saved| saved.is_old) {
+            self.wanted_picture.send_replace(address.cloned());
+        }
+        if let Some(saved) = saved {
+            self.has_picture = true;
+            self.send(Update::Picture(Some(saved.picture)));
+        }
+    }
+
+    /// The user's profile is another one now, or has been deleted. The picture may be the same.
+    async fn profile_changed(&mut self) {
+        let address = self.database.picture_address().await;
+        if address == self.picture_address {
+            return;
+        }
+        self.picture_address.clone_from(&address);
+        // Nothing is saved from the new address, so this only deletes the old picture.
+        self.database.picture(address.as_ref()).await;
+        if std::mem::take(&mut self.has_picture) {
+            self.send(Update::Picture(None));
+        }
+        self.wanted_picture.send_replace(address);
     }
 
     async fn begin(&mut self, request: RequestId, begin: Begin) {
@@ -270,6 +320,14 @@ impl Recording {
                 }
             }
             Record::Checked(of, time) => self.database.save_checked(of, time).await,
+            Record::Picture { address, picture } => {
+                // The profile may have changed since.
+                if self.picture_address.as_ref() == Some(&address) {
+                    self.database.save_picture(&address, &picture).await;
+                    self.has_picture = true;
+                    self.send(Update::Picture(Some(picture)));
+                }
+            }
             Record::RelayList(list) => {
                 self.save(&list).await;
             }
@@ -303,6 +361,10 @@ impl Recording {
     async fn save(&mut self, event: &NostrEvent) -> bool {
         match self.database.save(event).await {
             Saved::Kept { deleted } => {
+                let is_own = event.pubkey == self.user;
+                if is_own && (event.kind == Kind::Metadata || !deleted.is_empty()) {
+                    self.profile_changed().await;
+                }
                 if !deleted.is_empty() {
                     self.send(Update::Deleted(
                         deleted.iter().map(EventId::to_hex).collect(),

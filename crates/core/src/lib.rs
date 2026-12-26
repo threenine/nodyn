@@ -9,14 +9,16 @@
 //! signature, encryption and decryption goes to a remote signer over NIP-46.
 //!
 //! The `signer` feature enables [`signer`], [`sign_in_relays`] and [`session`], and the
-//! `reader` feature enables [`reader`], [`store`], [`profile`], [`notes`] and [`follows`]. The
-//! applet leaves both off: it only reads [`account::AccountState`].
+//! `reader` feature enables [`reader`], [`store`], [`profile`], [`picture`], [`notes`] and
+//! [`follows`]. The applet leaves both off: it only reads [`account::AccountState`].
 
 pub mod account;
 #[cfg(feature = "reader")]
 pub mod follows;
 #[cfg(feature = "reader")]
 pub mod notes;
+#[cfg(feature = "reader")]
+pub mod picture;
 #[cfg(feature = "reader")]
 pub mod profile;
 #[cfg(feature = "reader")]

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::app::CosmicFlags;
 use cosmic::cosmic_config::CosmicConfigEntry;
+use cosmic::iced::core::image;
 use cosmic::iced::futures::{Stream, StreamExt};
 use cosmic::iced::task::Handle;
 use cosmic::iced::widget::qr_code;
@@ -12,6 +13,7 @@ use cosmic::prelude::*;
 use cosmic::widget;
 use nodyn_core::account::{AccountState, state_config};
 use nodyn_core::notes::Link as WebLink;
+use nodyn_core::picture::Picture;
 use nodyn_core::profile::PersonKey;
 use nodyn_core::reader::{
     self, About, Connection, Event, Reader, ReaderSettings, RelayState, Request, RequestId,
@@ -169,6 +171,8 @@ struct Reading {
     /// Requests for the user's own events. Requests about other people are kept apart, in
     /// `people`, so a slow one never holds up a refresh.
     checking: Checking,
+    /// The user's own. Made once, because the renderer knows it by its handle.
+    picture: Option<image::Handle>,
     people: People,
     notes: Notes,
     feed: Feed,
@@ -198,6 +202,12 @@ impl Reading {
                 self.notes.start(&reader);
                 self.reader = Some(reader);
                 self.ask_again();
+            }
+            Update::Picture(picture) => {
+                self.picture = picture.map(|picture| {
+                    let pixels = picture.pixels().to_vec();
+                    image::Handle::from_rgba(Picture::SIZE, Picture::SIZE, pixels)
+                });
             }
             Update::LastChecked(NotesOf::User, time) => self.checking.checked_before(time),
             Update::LastChecked(NotesOf::Followed, time) => self.feed.checking.checked_before(time),
@@ -678,6 +688,7 @@ impl cosmic::Application for App {
             Account::WaitingForScan { qr, relays, .. } => views::scan(qr.as_deref(), relays),
             Account::SignedIn { user, link, .. } => {
                 let Reading {
+                    picture,
                     people,
                     notes,
                     feed,
@@ -689,6 +700,7 @@ impl cosmic::Application for App {
                     ..
                 } = &self.reading;
                 let known = Known {
+                    picture: picture.as_ref(),
                     people,
                     notes,
                     feed,
@@ -1673,6 +1685,32 @@ mod tests {
         // Late, from the sign-in before.
         let _ = app.update(found());
         assert!(app.reading.people.profile(user()).is_none());
+    }
+
+    #[test]
+    fn the_picture_is_forgotten_with_its_user() {
+        let mut app = signed_in();
+        let sign_in = app.reading.sign_in;
+        let picture = || Picture::from_pixels(vec![9; 256 * 256 * 4]);
+        assert!(picture().is_some());
+        let sent = |picture| Message::Reading(sign_in, Update::Picture(picture));
+        let _ = app.update(sent(picture()));
+        assert!(app.reading.picture.is_some());
+        let _ = app.update(sent(None));
+        assert!(app.reading.picture.is_none());
+
+        let _ = app.update(sent(picture()));
+        app.show_home(user(), Link::Offline, None);
+        assert!(app.reading.picture.is_none());
+        // Late, from the sign-in before.
+        let _ = app.update(sent(picture()));
+        assert!(app.reading.picture.is_none());
+
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, Update::Picture(picture())));
+        assert!(app.reading.picture.is_some());
+        app.sign_out_locally(None);
+        assert!(app.reading.picture.is_none());
     }
 
     #[tokio::test]

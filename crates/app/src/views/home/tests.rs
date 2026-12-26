@@ -65,6 +65,7 @@ fn no_follows() -> &'static Follows {
 fn known(people: &People) -> Known<'_> {
     Known {
         people,
+        picture: None,
         notes: no_notes(),
         feed: Box::leak(Box::default()),
         follows: no_follows(),
@@ -235,7 +236,7 @@ async fn profiles_fit_the_smallest_window() {
             let shown = Person {
                 key: person,
                 profile: found.profile(person),
-                own: true,
+                whose: Whose::User(None),
             };
             let name = in_window(&mut ui, size, &shown.name());
             // One line of `title4`.
@@ -305,7 +306,7 @@ fn a_person_row_says_which_row_opened_the_profile() {
     let person = Person {
         key: key(9),
         profile: None,
-        own: false,
+        whose: Whose::SomeoneElse,
     };
     let size = Size::new(300.0, 60.0);
     let long = "W".repeat(100);

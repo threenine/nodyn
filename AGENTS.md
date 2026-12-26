@@ -36,11 +36,23 @@ architecture or branch work.
 - Other people's events (`About::FromPeople`) also come only from the relays in the user's
   list. Never contact the relays those people use.
 - No `nostr`, `nostr-sdk` or `nostr-sqlite` type may appear in the public API of
-  `nodyn_core::reader`, `nodyn_core::store`, `nodyn_core::profile`, `nodyn_core::notes` or
-  `nodyn_core::follows`.
+  `nodyn_core::reader`, `nodyn_core::store`, `nodyn_core::profile`, `nodyn_core::picture`,
+  `nodyn_core::notes` or `nodyn_core::follows`.
 - Profiles are read-only: they are changed in the user's signer app. `Profile` leaves out
   `picture`, `banner` and `website`, so no view can load an address someone else chose. Never
   mark a NIP-05 identifier as verified.
+- The one picture Nodyn loads is the signed-in user's own (owner, 2026-12-25), because they chose
+  its host. Everyone else keeps the dots. `nodyn_core::picture` takes the address from the user's
+  own newest saved profile and gives the app only a finished `Picture`, never an address. Keep it
+  so that no view can load one.
+- Only `https` addresses are used, and only if every network address of the host is public.
+  `Network` connects to the address it checked, and checks again after each redirect. Never look a
+  name up twice, follow redirects automatically, or add a header that could identify the user. A
+  download has limits on bytes, pixels and time. Only tests may change what `Network` allows.
+- A picture's corners are rounded in the saved copy, because iced rounds pictures wrongly when it
+  draws without a graphics card.
+- The same address is downloaded from again only when Nodyn starts and the saved copy is 7 days
+  old. After a failure, only `Reader::reconnect` or the next start tries again.
 - Text other people wrote goes through `nodyn_core::profile` (`Profile` or `note_text`) before it
   is shown. Changing `profile/avatar.rs` gives everyone a new avatar.
 - Notes, the user's own and those in the feed, go through `nodyn_core::notes`, which splits a note
@@ -90,7 +102,7 @@ architecture or branch work.
   recorder task opens it, and only `Accounts::remove_all_except` deletes it, after it is closed.
   `followers.sqlite3` beside it, with the same rules, says who follows the user.
   `checked` beside it holds the time of the last check that a relay answered, and `feed-checked`
-  the same for the feed.
+  the same for the feed. `picture` holds the address and a small copy of the user's picture.
   It holds the user's own kinds 0, 1, 3, 5 and 10002, other people's kind 0, and kinds 1 and 5 by
   the people the user follows, and never a secret. Add a kind in `Database::keeps` only when a view needs it.
 - Of the notes by followed people, only the newest 5,000 are kept (`FEED_NOTES`), and none by
