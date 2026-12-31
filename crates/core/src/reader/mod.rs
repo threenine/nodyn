@@ -9,8 +9,10 @@
 //! and what they return is saved. The relay list is saved too, so later starts connect at
 //! once and look for a newer list meanwhile.
 //!
-//! The user's own picture is the one thing that does not come from a relay. It is downloaded from
-//! the address in their newest profile, and saved: see [`picture`](crate::picture).
+//! Pictures are the one thing that does not come from a relay. The user's own is downloaded from the
+//! address in their newest profile, and saved: see [`picture`](crate::picture). Other people's are
+//! too, but only once the app has asked for them with [`Reader::show_others_pictures`], and only for
+//! the people it names with [`Reader::show_pictures_of`].
 //!
 //! It needs only the public key, so it works while the signer is offline. It never
 //! publishes anything and never answers a relay's sign-in request (NIP-42).
@@ -31,6 +33,7 @@ use crate::store::{Accounts, NotesOf};
 
 mod client;
 mod followers;
+mod others;
 mod picture;
 mod recorder;
 mod relay_list;
@@ -233,6 +236,10 @@ enum Ask {
     Followers,
     /// To try again whatever is not working.
     Reconnect,
+    /// Pictures of these people, and nobody else.
+    PicturesOf(Vec<PersonKey>),
+    /// Whether to show other people's pictures.
+    OthersPictures(bool),
     /// To save when notes were last looked for, as a Unix time.
     SaveChecked(NotesOf, u64),
 }
@@ -293,10 +300,25 @@ impl Reader {
     /// Connects again to every relay that has dropped or stopped answering, without waiting for
     /// the next automatic attempt. Looks for the relay list again if there is none to use, or if
     /// nobody answered the last time. Requests made after this wait for both. Tries again to
-    /// download the user's picture too, if that failed.
+    /// download any picture too, if that failed.
     pub fn reconnect(&self) {
         // Fails only if reading has stopped.
         let _ = self.ask(Ask::Reconnect);
+    }
+
+    /// Turns other people's pictures on or off. They start off, and no host is contacted for one
+    /// until this turns them on. Off takes them all back with [`Update::OthersPicture`], stops
+    /// every download and deletes the saved ones.
+    pub fn show_others_pictures(&self, shown: bool) {
+        let _ = self.ask(Ask::OthersPictures(shown));
+    }
+
+    /// Asks for pictures of these people, who are in or near the view, and of nobody else.
+    /// [`Update::OthersPicture`] follows for each that has one: at once if it is saved, or after
+    /// it has been downloaded. The first ones go first. Leave out the user, whose picture is always
+    /// sent.
+    pub fn show_pictures_of(&self, people: Vec<PersonKey>) {
+        let _ = self.ask(Ask::PicturesOf(people));
     }
 
     /// Saves when these notes were last looked for, as a Unix time. The next time reading
@@ -325,6 +347,13 @@ pub enum Update {
     /// The user's own picture, or `None` if there is none to show any more. Sent without being
     /// asked for: first the saved one, then whenever it changes.
     Picture(Option<Picture>),
+    /// Another person's picture, or `None` to show none any more. All of these people have the same
+    /// one. Sent for those named with [`Reader::show_pictures_of`], and again when it changes. The
+    /// picture of someone who has long been out of view is taken back, so keep each until then.
+    OthersPicture {
+        people: Vec<PersonKey>,
+        picture: Option<Picture>,
+    },
     /// Relays cannot be read. Requests are still answered from the store.
     Unavailable(Unavailable),
     /// The user's relays, in the order they are listed. Sent again if a newer list has

@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::ops::Range;
 
 use cosmic::iced::core::keyboard::{self, key::Named};
 use cosmic::iced::core::widget::operation::{Focusable, Operation};
@@ -100,7 +101,7 @@ pub struct LongList<'a, K, Message> {
     key: Box<dyn Fn(usize) -> K + 'a>,
     view: Box<dyn Fn(usize) -> Element<'a, Message> + 'a>,
     is_heading: Box<dyn Fn(usize) -> bool + 'a>,
-    on_view: Option<Box<dyn Fn(usize) -> Message + 'a>>,
+    on_view: Option<Box<dyn Fn(Range<usize>) -> Message + 'a>>,
     page_keys: bool,
     /// The rows laid out, in order.
     rows: Vec<Row<'a, K, Message>>,
@@ -142,8 +143,8 @@ impl<'a, K: Clone + Eq + Hash + 'static, Message> LongList<'a, K, Message> {
         self
     }
 
-    /// Sent with the last row in view, whenever that or the length changes.
-    pub fn on_view(mut self, on_view: impl Fn(usize) -> Message + 'a) -> Self {
+    /// Sent with the rows in view, whenever those or the length change. Never with none.
+    pub fn on_view(mut self, on_view: impl Fn(Range<usize>) -> Message + 'a) -> Self {
         self.on_view = Some(Box::new(on_view));
         self
     }
@@ -165,14 +166,23 @@ struct State<K> {
     focus_inside: Option<(K, usize)>,
     /// Focus may have moved, by Tab for example.
     check_focus: bool,
-    /// The last row in view and the length, as last sent.
-    sent: Option<(usize, usize)>,
-    /// The last row in view.
-    last: usize,
+    /// What was last sent.
+    sent: Option<Sent>,
+    /// The rows in view.
+    in_view: Range<usize>,
     bar: Option<Bar>,
     /// How far down the bar it was taken hold of.
     dragging: Option<f32>,
     finger: Option<(touch::Finger, Point)>,
+}
+
+/// What the app has been told is in view.
+#[derive(PartialEq)]
+struct Sent {
+    rows: Range<usize>,
+    length: usize,
+    /// Tells one list from another shown later in the same place.
+    list: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -402,7 +412,7 @@ impl<K: Clone + Eq + Hash + 'static, Message> Widget<Message, cosmic::Theme, cos
             focus_inside: None,
             check_focus: false,
             sent: None,
-            last: 0,
+            in_view: 0..0,
             bar: None,
             dragging: None,
             finger: None,
@@ -535,7 +545,7 @@ impl<K: Clone + Eq + Hash + 'static, Message> Widget<Message, cosmic::Theme, cos
             state.focus_inside = None;
             state.focused = true;
         }
-        state.last = end - 1;
+        state.in_view = index..end;
 
         let tops = self.tops(&position.heights);
         let whole = tops[length];
@@ -620,10 +630,17 @@ impl<K: Clone + Eq + Hash + 'static, Message> Widget<Message, cosmic::Theme, cos
         if let Event::Window(window::Event::RedrawRequested(_)) = event
             && let Some(on_view) = &self.on_view
             && self.length > 0
-            && state.sent != Some((state.last, self.length))
+            && !state.in_view.is_empty()
         {
-            state.sent = Some((state.last, self.length));
-            shell.publish(on_view(state.last));
+            let sent = Sent {
+                rows: state.in_view.clone(),
+                length: self.length,
+                list: std::ptr::from_ref(self.scroll).addr(),
+            };
+            if state.sent.as_ref() != Some(&sent) {
+                shell.publish(on_view(sent.rows.clone()));
+                state.sent = Some(sent);
+            }
         }
 
         // The bar comes first, as it is drawn over the rows.

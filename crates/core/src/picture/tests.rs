@@ -178,7 +178,7 @@ pub fn plain(colour: [u8; 3], format: ImageFormat) -> Vec<u8> {
 
 /// The colour in the middle of a picture.
 pub fn colour(picture: &Picture) -> [u8; 4] {
-    pixel(picture, 128, 128)
+    pixel(picture, picture.side() / 2, picture.side() / 2)
 }
 
 fn pixel(picture: &Picture, x: u32, y: u32) -> [u8; 4] {
@@ -458,7 +458,7 @@ fn every_supported_type_becomes_a_small_square() {
         ImageFormat::WebP,
         ImageFormat::Gif,
     ] {
-        let picture = Picture::make(&plain([200, 40, 90], format)).unwrap();
+        let picture = Picture::make(&plain([200, 40, 90], format), Picture::SIZE).unwrap();
         assert_eq!(picture.pixels().len(), 256 * 256 * 4);
         assert!(is_close(colour(&picture), [200, 40, 90, 255]), "{format:?}");
     }
@@ -474,7 +474,7 @@ fn a_picture_keeps_its_middle_and_loses_its_corners() {
     });
     let mut file = Cursor::new(Vec::new());
     bands.write_to(&mut file, ImageFormat::Png).unwrap();
-    let picture = Picture::make(file.get_ref()).unwrap();
+    let picture = Picture::make(file.get_ref(), Picture::SIZE).unwrap();
     for (x, y) in [(128, 128), (5, 128), (250, 128), (128, 0), (128, 255)] {
         assert_eq!(pixel(&picture, x, y), [0, 255, 0, 255], "{x},{y}");
     }
@@ -487,7 +487,7 @@ fn a_picture_keeps_its_middle_and_loses_its_corners() {
     }
     assert_eq!(pixel(&picture, 64, 0)[3], 255);
 
-    let same = Picture::from_png(&picture.to_png().unwrap()).unwrap();
+    let same = Picture::from_png(&picture.to_png().unwrap(), Picture::SIZE).unwrap();
     assert!(same == picture);
 }
 
@@ -510,7 +510,7 @@ fn a_photo_is_turned_the_way_it_was_taken() {
     encoder
         .write_image(&rgb, 80, 80, ExtendedColorType::Rgb8)
         .unwrap();
-    let picture = Picture::make(&file).unwrap();
+    let picture = Picture::make(&file, Picture::SIZE).unwrap();
     assert!(is_close(pixel(&picture, 220, 128), [255, 0, 0, 255]));
     assert!(is_close(pixel(&picture, 30, 128), [0, 0, 255, 255]));
     // Nothing else from the file is kept.
@@ -528,7 +528,7 @@ fn whatever_is_not_a_good_picture_is_refused() {
         svg,
         &good[..good.len() / 2],
     ] {
-        assert!(Picture::make(bad).is_none());
+        assert!(Picture::make(bad, Picture::SMALL).is_none());
     }
     // Only the size is changed, so opening it would fail too. That it takes no time or memory
     // was measured before this was built.
@@ -537,7 +537,7 @@ fn whatever_is_not_a_good_picture_is_refused() {
     }
     assert!(decoder(&sized(6000, 4000)).is_some());
     // The right type, but not one that Nodyn wrote.
-    assert!(Picture::from_png(&good).is_none());
+    assert!(Picture::from_png(&good, Picture::SMALL).is_none());
 }
 
 /// A PNG that says it has this size, with nothing in it.

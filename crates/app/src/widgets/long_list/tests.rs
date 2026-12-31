@@ -21,7 +21,7 @@ struct Model {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Message {
-    Seen(usize),
+    Seen(Range<usize>),
     Pressed(u32),
 }
 
@@ -270,13 +270,23 @@ fn it_says_what_has_been_seen_once() {
     let mut screen = Screen::new(SIZE);
     let first = screen.events(model.view(), []);
     assert!(
-        matches!(first[..], [Message::Seen(last)] if last < 10),
+        matches!(&first[..], [Message::Seen(rows)] if rows.start == 0 && (2..10).contains(&rows.end)),
         "{first:?}"
     );
     assert_eq!(screen.events(model.view(), []), []);
-    assert_eq!(screen.key(model.view(), Named::End), [Message::Seen(299)]);
+    let end = screen.key(model.view(), Named::End);
+    assert!(
+        matches!(&end[..], [Message::Seen(rows)] if rows.start > 290 && rows.end == 300),
+        "{end:?}"
+    );
     model.keys.push(300);
-    assert_eq!(screen.events(model.view(), []), [Message::Seen(299)]);
+    assert_eq!(screen.events(model.view(), []), end);
+    // Another list in its place, scrolled to the same rows.
+    let mut other = Model::new(0..301);
+    std::mem::swap(&mut other.scroll, &mut model.scroll);
+    let mut boxed = Box::new(other);
+    boxed.keys.truncate(301);
+    assert_eq!(screen.events(boxed.view(), []), end);
 }
 
 #[test]

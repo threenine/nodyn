@@ -3,13 +3,16 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cosmic::iced::core::image::Handle;
 use jiff::Timestamp;
 use nodyn_core::profile::{PersonKey, Profile, note_text};
 use nodyn_core::reader::{About, Event, Reader, Request, RequestId};
 
 mod listing;
 
-pub use listing::{Filter, Listing};
+#[cfg(test)]
+pub use listing::PICTURES_AFTER;
+pub use listing::{Filter, Listing, in_view};
 
 const PROFILE: u16 = 0;
 const NOTE: u16 = 1;
@@ -43,6 +46,8 @@ pub enum Place {
 #[derive(Default)]
 pub struct People {
     profiles: HashMap<PersonKey, Known>,
+    /// Other people's pictures. The reader says which to keep.
+    pictures: HashMap<PersonKey, Handle>,
     /// Who is on screen, to ask about again after a refresh.
     on_screen: HashMap<Place, Vec<PersonKey>>,
     /// Who not to ask about again until a refresh.
@@ -76,6 +81,21 @@ impl People {
     /// What this person says about themselves, if that has been found.
     pub fn profile(&self, person: PersonKey) -> Option<&Profile> {
         self.profiles.get(&person).map(|known| &known.profile)
+    }
+
+    /// This person's picture, if the reader has sent one. Never the user's own.
+    pub fn picture(&self, person: PersonKey) -> Option<&Handle> {
+        self.pictures.get(&person)
+    }
+
+    /// Keeps one picture for all of these people, or takes theirs away.
+    pub fn set_picture(&mut self, people: Vec<PersonKey>, picture: Option<&Handle>) {
+        for person in people {
+            match picture {
+                Some(picture) => self.pictures.insert(person, picture.clone()),
+                None => self.pictures.remove(&person),
+            };
+        }
     }
 
     /// Whether their name, NIP-05 identifier or description has `query` in it, which must be in

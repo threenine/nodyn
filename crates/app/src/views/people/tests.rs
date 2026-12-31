@@ -15,7 +15,7 @@ use crate::notes::Notes;
 use crate::notes::tests::named;
 use crate::people::Place;
 use crate::people::tests::{event, reader};
-use crate::views::{Home, Known, Panel, home};
+use crate::views::{Home, Known, Panel, PictureSwitch, home};
 use crate::widgets::testing::Screen;
 
 /// The smallest window, less libcosmic's header, borders and padding.
@@ -87,6 +87,10 @@ impl Window {
                 feed: Box::leak(Box::default()),
                 people,
                 picture: picture.as_ref(),
+                pictures: PictureSwitch {
+                    on: true,
+                    unsaved: None,
+                },
                 notes,
                 follows,
                 followers,
@@ -281,10 +285,10 @@ fn thousands_of_people_show_only_what_is_near_and_say_what_is_seen() {
     let mut screen = Screen::new(WIDE);
     let messages = screen.events(window.view(), []);
     let seen = messages.iter().find_map(|message| match message {
-        Message::PeopleSeen(View::Following, row) => Some(*row),
+        Message::PeopleSeen(View::Following, rows) => Some(rows.end),
         _ => None,
     });
-    assert!(seen.is_some_and(|row| row < 15), "{messages:?}");
+    assert!(seen.is_some_and(|end| end < 16), "{messages:?}");
     assert!(window.shows(&mut screen, &person(2).short_npub()));
     assert!(!window.shows(&mut screen, &person(40).short_npub()));
 }
@@ -612,4 +616,93 @@ fn the_users_picture_shows_wherever_they_do_and_for_nobody_else() {
     assert_eq!(screen.count_pixels(window.view(), MAGENTA), 0);
     window.picture = picture;
     assert!(screen.count_pixels(window.view(), MAGENTA) > 0);
+}
+
+/// A plain picture as the reader sends it for someone else, still with its corners.
+fn plain() -> Handle {
+    let side = nodyn_core::picture::Picture::SMALL;
+    let pixels = [255, 0, 255, 255].repeat(side as usize * side as usize);
+    Handle::from_rgba(side, side, pixels)
+}
+
+#[test]
+fn other_peoples_pictures_show_wherever_they_do_and_move_nothing() {
+    let with = |view, panel, selected| Home {
+        view,
+        panel,
+        selected,
+        ..Home::default()
+    };
+    let narrow = Size::new(600.0, 700.0);
+    for (size, home, sizes) in [
+        // Both panels.
+        (WIDE, with(View::Notes, None, None), &[36, 36][..]),
+        // The full list, and the profile beside it.
+        (
+            WIDE,
+            with(View::Following, None, Some(person(2))),
+            &[36, 72],
+        ),
+        (
+            WIDE,
+            with(View::Followers, None, Some(person(2))),
+            &[36, 72],
+        ),
+        (narrow, with(View::Following, None, Some(person(2))), &[36]),
+        (narrow, with(View::Followers, None, None), &[36]),
+        (
+            narrow,
+            with(View::Notes, Some(Panel::Profile(person(2))), None),
+            &[72],
+        ),
+        (narrow, with(View::Notes, Some(Panel::Account), None), &[]),
+    ] {
+        let mut window = Window::new(home, 3);
+        window.followers = followed_by(&[1, 2, 3].map(person), 1, 1);
+        let mut screen = Screen::new(size);
+        let name = person(3).short_npub();
+        let before = screen.text(window.view(), &name);
+        assert_eq!(screen.count_pixels(window.view(), MAGENTA), 0);
+
+        window.people.set_picture(vec![person(2)], Some(&plain()));
+        let expected: usize = sizes.iter().map(|size| size * size).sum();
+        let count = screen.count_pixels(window.view(), MAGENTA);
+        assert_eq!(count, expected, "{home:?}");
+        assert_eq!(screen.text(window.view(), &name), before);
+
+        window.people.set_picture(vec![person(2)], None);
+        assert_eq!(screen.count_pixels(window.view(), MAGENTA), 0);
+    }
+}
+
+/// `cargo test --release -p nodyn-app -- --ignored --nocapture time_`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn time_scrolling_past_thousands_of_pictures() {
+    let mut window = Window::new(FOLLOWING, 2000);
+    let mut screen = Screen::new(WIDE);
+    let side = nodyn_core::picture::Picture::SMALL;
+    let pixels = side as usize * side as usize * 4;
+    for step in 0..2_u32 {
+        let start = std::time::Instant::now();
+        for turn in 0..200_u32 {
+            if step == 1 {
+                // New ones for about as many as come into view.
+                for n in 0..2 {
+                    let shade = (turn % 250).to_le_bytes()[0];
+                    let picture = Handle::from_rgba(side, side, vec![shade; pixels]);
+                    let who = person(turn * 2 + n + 12);
+                    window.people.set_picture(vec![who], Some(&picture));
+                }
+            }
+            screen.wheel(window.view(), 120.0);
+            screen.count_pixels(window.view(), MAGENTA);
+        }
+        let with = ["without", "with"][step as usize];
+        eprintln!(
+            "each scroll drawn {with} pictures: {:?}",
+            start.elapsed() / 200
+        );
+        window.follows.listing.scroll.to_top();
+    }
 }

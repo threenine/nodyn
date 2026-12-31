@@ -1,5 +1,5 @@
-//! What stands for a person: a pattern of dots, or the user's own picture. Nothing is downloaded to
-//! draw either.
+//! What stands for a person: a pattern of dots, or their picture. Nothing is downloaded to draw
+//! either.
 
 use cosmic::iced::core::image::{Handle, Image, Renderer as _};
 use cosmic::iced::core::layout::{self, Layout};
@@ -18,12 +18,12 @@ const CORNER: f32 = Picture::CORNER;
 const FIRST_DOT: f32 = 0.24;
 const DOT_SPACING: f32 = 0.26;
 
-/// Whose avatar it is. Only the user's own can have a picture.
+/// Whose avatar it is, with their picture if there is one. Its corners are round already.
 #[derive(Debug, Clone, Copy)]
 pub enum Whose<'a> {
-    /// The signed-in user's, with their picture if there is one. Its corners are round already.
+    /// The signed-in user's.
     User(Option<&'a Handle>),
-    SomeoneElse,
+    SomeoneElse(Option<&'a Handle>),
 }
 
 /// Someone's avatar, `size` pixels wide. The user's own has its own colours.
@@ -34,7 +34,7 @@ pub fn avatar<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let (own, picture) = match whose {
         Whose::User(picture) => (true, picture.cloned()),
-        Whose::SomeoneElse => (false, None),
+        Whose::SomeoneElse(picture) => (false, picture.cloned()),
     };
     Element::new(Dots {
         avatar: person.avatar(),

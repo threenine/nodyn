@@ -66,7 +66,7 @@ pub fn notes<'a>(
             },
         )
         .headings(|index| matches!(rows[index], Row::Month(_)))
-        .on_view(Message::NotesSeen)
+        .on_view(|rows| Message::NotesSeen(rows.end - 1))
         .into()
     };
     let below = if notes.is_empty() {

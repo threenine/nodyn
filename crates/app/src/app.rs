@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,11 +10,12 @@ use cosmic::iced::core::image;
 use cosmic::iced::futures::{Stream, StreamExt};
 use cosmic::iced::task::Handle;
 use cosmic::iced::widget::qr_code;
-use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::iced::{Alignment, Length, Size, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use nodyn_core::account::{AccountState, state_config};
 use nodyn_core::notes::Link as WebLink;
+use nodyn_core::other_pictures::OtherPictures;
 use nodyn_core::picture::Picture;
 use nodyn_core::profile::PersonKey;
 use nodyn_core::reader::{
@@ -32,7 +35,7 @@ use crate::followers::Followers;
 use crate::follows::Follows;
 use crate::notes::{NoteNumber, Notes, RowKey, Tab};
 use crate::people::{Filter, Latest, Listing, People, Place};
-use crate::views::{self, Home, Known, Panel, RelayEditor, UserRelays, View};
+use crate::views::{self, Home, Known, Panel, PictureSwitch, RelayEditor, UserRelays, View};
 use crate::widgets;
 
 /// Launch flags. Later this will carry `--open <id>` from the applet.
@@ -173,6 +176,8 @@ struct Reading {
     checking: Checking,
     /// The user's own. Made once, because the renderer knows it by its handle.
     picture: Option<image::Handle>,
+    /// Whose pictures the reader was last asked for.
+    shown: Vec<PersonKey>,
     people: People,
     notes: Notes,
     feed: Feed,
@@ -204,10 +209,11 @@ impl Reading {
                 self.ask_again();
             }
             Update::Picture(picture) => {
-                self.picture = picture.map(|picture| {
-                    let pixels = picture.pixels().to_vec();
-                    image::Handle::from_rgba(Picture::SIZE, Picture::SIZE, pixels)
-                });
+                self.picture = picture.as_ref().map(handle);
+            }
+            Update::OthersPicture { people, picture } => {
+                let picture = picture.as_ref().map(handle);
+                self.people.set_picture(people, picture.as_ref());
             }
             Update::LastChecked(NotesOf::User, time) => self.checking.checked_before(time),
             Update::LastChecked(NotesOf::Followed, time) => self.feed.checking.checked_before(time),
@@ -445,6 +451,12 @@ impl Reading {
     }
 }
 
+/// A picture as the renderer takes it. It knows each by its handle, so make one only once.
+fn handle(picture: &Picture) -> image::Handle {
+    let side = picture.side();
+    image::Handle::from_rgba(side, side, picture.pixels().to_vec())
+}
+
 /// With `NODYN_TIMING` set, prints how long after launch saved events arrived, to check the
 /// startup target (under one second).
 fn log_timing(events: usize) {
@@ -539,15 +551,19 @@ pub enum Message {
     SearchNotes(String),
     /// The last row of the notes in view.
     NotesSeen(usize),
-    /// The same in the feed.
-    FeedSeen(usize),
+    /// The rows of the feed in view.
+    FeedSeen(Range<usize>),
     ShowAll(NoteNumber),
     SearchPeople(View, String),
     FilterPeople(View, Filter),
-    /// The last row of a full list of people in view.
-    PeopleSeen(View, usize),
+    /// The rows of a full list of people in view.
+    PeopleSeen(View, Range<usize>),
     /// The same, for the panel beside the notes.
-    PeopleSeenBeside(View, usize),
+    PeopleSeenBeside(View, Range<usize>),
+    /// The size of everything below the header.
+    Resized(Size),
+    /// Whether to show other people's pictures.
+    ShowPictures(bool),
     /// Whether the pointer is over a list of followers.
     PointAtFollowers(bool),
     CopyNote(NoteNumber),
@@ -585,6 +601,14 @@ pub struct App {
     opener_note: Option<NoteNumber>,
     /// Where events are saved.
     accounts: Accounts,
+    /// Whether the window has room for a right column.
+    is_wide: bool,
+    /// Whether other people's pictures are shown.
+    shows_pictures: bool,
+    /// Where that is saved.
+    picture_setting: OtherPictures,
+    /// Why the last change to it was not saved.
+    unsaved_pictures: Option<String>,
 }
 
 impl cosmic::Application for App {
@@ -615,6 +639,7 @@ impl cosmic::Application for App {
         let sign_in_relays = SignInRelays::load();
         // Ask the first time Nodyn runs, before anything uses a relay.
         let relay_editor = sign_in_relays.is_none().then(RelayEditor::first_time);
+        let picture_setting = OtherPictures::in_settings();
         let app = Self {
             core,
             account: Account::Restoring,
@@ -633,6 +658,10 @@ impl cosmic::Application for App {
             selected_first: None,
             opener_note: None,
             accounts,
+            is_wide: false,
+            shows_pictures: picture_setting.are_shown(),
+            picture_setting,
+            unsaved_pictures: None,
         };
         (app, Task::batch([title, crate::theme::load_fonts(), load]))
     }
@@ -711,6 +740,10 @@ impl cosmic::Application for App {
                         unavailable: *unavailable,
                     },
                     checking,
+                    pictures: PictureSwitch {
+                        on: self.shows_pictures,
+                        unsaved: self.unsaved_pictures.as_deref(),
+                    },
                 };
                 return views::home(self.home, *user, link, known, self.error.as_deref());
             }
@@ -737,9 +770,26 @@ impl cosmic::Application for App {
             .into()
     }
 
+    fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+        // Thousands of these can come one after another, and something else always follows.
+        let is_one_of_many = matches!(message, Message::Reading(_, Update::Event { .. }));
+        let task = self.handle(message);
+        if !is_one_of_many {
+            self.show_pictures();
+        }
+        task
+    }
+}
+
+/// Someone's row in the Followers panel.
+fn follower_row(person: PersonKey) -> widget::Id {
+    views::panel_row_id(View::Followers, person)
+}
+
+impl App {
     // One flat match reads better than one split to be shorter.
     #[allow(clippy::too_many_lines)]
-    fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+    fn handle(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
             Message::Loaded(loaded) => return self.loaded(loaded),
             Message::BunkerInput(text) => self.bunker_input = text,
@@ -817,7 +867,11 @@ impl cosmic::Application for App {
                 if let Update::Saved { events, .. } = &update {
                     log_timing(events.len());
                 }
+                let has_started = matches!(update, Update::Started(_));
                 self.reading.update(sign_in, update);
+                if has_started && let Some(reader) = &self.reading.reader {
+                    reader.show_others_pictures(self.shows_pictures);
+                }
                 self.select_first();
             }
             Message::DismissError => self.error = None,
@@ -832,7 +886,7 @@ impl cosmic::Application for App {
                 reading.follows.listing.open();
                 reading.followers.listing.open();
                 if view.lists_people() {
-                    reading.listing(view).seen(0);
+                    reading.listing(view).about_to_show();
                 }
                 if view == View::Feed {
                     reading.feed.open(reading.reader.as_ref());
@@ -864,8 +918,7 @@ impl cosmic::Application for App {
                     ..
                 } = &mut self.reading;
                 if self.home.view == View::Feed {
-                    feed.show(tab);
-                    feed.seen(0, reader.as_ref());
+                    feed.show(tab, reader.as_ref());
                     self.reading.name_people();
                 } else {
                     notes.show(tab);
@@ -877,9 +930,9 @@ impl cosmic::Application for App {
                 let Reading { reader, notes, .. } = &mut self.reading;
                 notes.seen(row, reader.as_ref());
             }
-            Message::FeedSeen(row) => {
+            Message::FeedSeen(rows) => {
                 let Reading { reader, feed, .. } = &mut self.reading;
-                feed.seen(row, reader.as_ref());
+                feed.seen(rows, reader.as_ref());
                 self.reading.name_people();
             }
             // Only one of them has a note with this number.
@@ -895,12 +948,12 @@ impl cosmic::Application for App {
                 self.reading.listing(view).show(filter);
                 self.reading.list_changed();
             }
-            Message::PeopleSeen(view, row) => {
-                self.reading.listing(view).seen(row);
+            Message::PeopleSeen(view, rows) => {
+                self.reading.listing(view).seen(rows);
                 self.reading.show_people();
             }
-            Message::PeopleSeenBeside(view, row) => {
-                self.reading.listing(view).seen_beside(row);
+            Message::PeopleSeenBeside(view, rows) => {
+                self.reading.listing(view).seen_beside(rows);
                 self.reading.show_people();
             }
             Message::PointAtFollowers(is_pointed_at) => {
@@ -923,17 +976,76 @@ impl cosmic::Application for App {
                 }
             }
             Message::ClosePanel => return self.close_panel(),
+            Message::Resized(size) => self.is_wide = size.width >= views::WIDE,
+            Message::ShowPictures(shown) => {
+                self.shows_pictures = shown;
+                if let Some(reader) = &self.reading.reader {
+                    reader.show_others_pictures(shown);
+                }
+                let saved = self.picture_setting.save(shown);
+                self.unsaved_pictures = saved.err().map(|error| error.to_string());
+            }
         }
         Task::none()
     }
-}
 
-/// Someone's row in the Followers panel.
-fn follower_row(person: PersonKey) -> widget::Id {
-    views::panel_row_id(View::Followers, person)
-}
+    /// Asks for pictures of the people on screen, if they are others than before.
+    fn show_pictures(&mut self) {
+        let Account::SignedIn { user, .. } = &self.account else {
+            return;
+        };
+        let mut shown = self.people_on_screen();
+        // The user's own comes without asking.
+        shown.retain(|person| person != user);
+        let mut seen = HashSet::new();
+        shown.retain(|person| seen.insert(*person));
+        if let Some(reader) = &self.reading.reader
+            && shown != self.reading.shown
+        {
+            reader.show_pictures_of(shown.clone());
+            self.reading.shown = shown;
+        }
+    }
 
-impl App {
+    /// Everyone whose avatar is in view or a few rows below, the most prominent first. Not those
+    /// who are only named, for example in a note.
+    fn people_on_screen(&self) -> Vec<PersonKey> {
+        let Reading {
+            people,
+            feed,
+            follows,
+            followers,
+            ..
+        } = &self.reading;
+        let Home {
+            view,
+            panel,
+            selected,
+            ..
+        } = self.home;
+        let mut shown = Vec::new();
+        // As in `views::home`: the panel covers the right column, or everything in a narrow window.
+        let selected = selected.filter(|_| self.is_wide);
+        shown.extend(match panel {
+            Some(Panel::Account) => None,
+            Some(Panel::Profile(person)) => selected.or(Some(person)),
+            None => selected,
+        });
+        if self.is_wide || panel.is_none() {
+            match view {
+                View::Notes => {}
+                View::Feed => shown.extend(feed.authors_in_view()),
+                View::Following => shown.extend(follows.listing.in_view(people)),
+                View::Followers => shown.extend(followers.listing.in_view(people)),
+            }
+        }
+        if self.is_wide && panel.is_none() && selected.is_none() {
+            shown.extend(follows.listing.in_view_beside());
+            shown.extend(followers.listing.in_view_beside());
+        }
+        shown
+    }
+
     fn open_profile(&mut self, person: PersonKey, opener: widget::Id) {
         let Reading { reader, people, .. } = &mut self.reading;
         // Already open beside the list, unless its relays could not be reached.
@@ -1545,6 +1657,11 @@ mod tests {
             selected_first: None,
             opener_note: None,
             accounts: Accounts::at("unused"),
+            is_wide: true,
+            shows_pictures: true,
+            // Never the real settings.
+            picture_setting: OtherPictures::at(std::path::Path::new("/dev/null")),
+            unsaved_pictures: None,
         };
         app.show_home(user(), Link::Offline, None);
         app
@@ -1691,7 +1808,7 @@ mod tests {
     fn the_picture_is_forgotten_with_its_user() {
         let mut app = signed_in();
         let sign_in = app.reading.sign_in;
-        let picture = || Picture::from_pixels(vec![9; 256 * 256 * 4]);
+        let picture = || Picture::from_pixels(256, vec![9; 256 * 256 * 4]);
         assert!(picture().is_some());
         let sent = |picture| Message::Reading(sign_in, Update::Picture(picture));
         let _ = app.update(sent(picture()));
@@ -2408,5 +2525,134 @@ mod tests {
         assert_eq!(app.left_behind, None);
         assert_eq!(app.update(Message::DeleteAgain).units(), 0);
         assert!(matches!(app.account, Account::WaitingForScan { .. }));
+    }
+
+    fn numbers(people: &[PersonKey]) -> Vec<u32> {
+        let number = |key: &PersonKey| u32::from_str_radix(&key.to_hex()[56..], 16).unwrap();
+        people.iter().map(number).collect()
+    }
+
+    /// Signed in and reading, with this many followers, in order, some of whom the user follows
+    /// too. Stop reading by dropping the first of these.
+    async fn with_followers(count: u32) -> (impl Sized, App) {
+        let (updates, reader) = people::tests::reader().await;
+        let mut app = signed_in();
+        let sign_in = app.reading.sign_in;
+        let _ = app.update(Message::Reading(sign_in, Update::Started(reader)));
+        // The newest follow comes first.
+        follow(&mut app, 1, &[3, 2, 1].map(person)).await;
+        followed(&mut app, &(1..=count).map(person).collect::<Vec<_>>()).await;
+        (updates, app)
+    }
+
+    #[tokio::test]
+    async fn pictures_are_asked_for_only_of_those_on_screen() {
+        let (_updates, mut app) = with_followers(2000).await;
+        let shown = |app: &App| numbers(&app.reading.shown);
+        // Nothing has been drawn yet.
+        assert!(shown(&app).is_empty());
+        let _ = app.update(Message::PeopleSeenBeside(View::Following, 0..2));
+        assert_eq!(shown(&app), [1, 2, 3]);
+        let _ = app.update(Message::PeopleSeenBeside(View::Followers, 20..25));
+        let after = u32::try_from(people::PICTURES_AFTER).unwrap();
+        let beside: Vec<u32> = [1, 2, 3].into_iter().chain(21..=25 + after).collect();
+        assert_eq!(shown(&app), beside);
+
+        // There is no right column in a narrow window, whatever was in it before.
+        let _ = app.update(Message::Resized(Size::new(600.0, 700.0)));
+        assert!(shown(&app).is_empty());
+        let _ = app.update(Message::Resized(Size::new(1264.0, 700.0)));
+        assert_eq!(shown(&app), beside);
+
+        // The list, with the profile of the first beside it.
+        let _ = app.update(Message::Show(View::Followers));
+        let _ = app.update(Message::PeopleSeen(View::Followers, 100..110));
+        let list: Vec<u32> = std::iter::once(1).chain(101..=110 + after).collect();
+        assert_eq!(shown(&app), list);
+        let _ = app.update(Message::Resized(Size::new(600.0, 700.0)));
+        assert_eq!(shown(&app), list[1..]);
+        // A panel covers it.
+        let _ = app.update(Message::OpenProfile(person(105), widget::Id::new("row")));
+        assert_eq!(shown(&app), [105]);
+        let _ = app.update(Message::OpenAccount);
+        assert!(shown(&app).is_empty());
+        let _ = app.update(Message::ClosePanel);
+
+        // A search needs everyone's profile, but only the pictures of those it shows.
+        let _ = app.update(Message::FilterPeople(View::Followers, Filter::Unmarked));
+        let first: Vec<u32> = (4..14 + after).collect();
+        assert_eq!(shown(&app), first);
+        let _ = app.update(Message::SearchPeople(View::Followers, "nobody".into()));
+        assert!(shown(&app).is_empty());
+
+        // Another sign-in starts with nobody.
+        app.show_home(user(), Link::Offline, None);
+        assert!(app.reading.shown.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pictures_in_the_feed_are_of_authors_and_never_of_the_user() {
+        let (_updates, mut app) = with_followers(3).await;
+        let named = format!("With nostr:{}", person(9).npub());
+        app.reading.feed.add(&[
+            people::tests::event(person(1), 1, 7, &named),
+            people::tests::event(person(2), 1, 6, "Hello"),
+            people::tests::event(person(1), 1, 5, "Again"),
+        ]);
+        let _ = app.update(Message::Show(View::Feed));
+        let _ = app.update(Message::FeedSeen(0..4));
+        // Then the panels, which nobody has scrolled.
+        assert_eq!(numbers(&app.reading.shown), [1, 2]);
+        let _ = app.update(Message::OpenProfile(user(), widget::Id::new("row")));
+        assert_eq!(numbers(&app.reading.shown), [1, 2]);
+        let _ = app.update(Message::OpenProfile(person(9), widget::Id::new("row")));
+        assert_eq!(numbers(&app.reading.shown), [9, 1, 2]);
+        let _ = app.update(Message::Show(View::Notes));
+        assert!(app.reading.shown.is_empty());
+    }
+
+    #[tokio::test]
+    async fn other_peoples_pictures_come_and_go_as_the_reader_says() {
+        let (_updates, mut app) = with_followers(3).await;
+        let sign_in = app.reading.sign_in;
+        let side = Picture::SMALL;
+        let picture = Picture::from_pixels(side, vec![9; side as usize * side as usize * 4]);
+        assert!(picture.is_some());
+        let sent = |people: &[u32], picture| {
+            let people = people.iter().copied().map(person).collect();
+            Message::Reading(sign_in, Update::OthersPicture { people, picture })
+        };
+        let _ = app.update(sent(&[1, 2], picture.clone()));
+        let of = |app: &App, n| app.reading.people.picture(person(n)).map(image::Handle::id);
+        // One copy for both.
+        assert!(of(&app, 1).is_some() && of(&app, 1) == of(&app, 2));
+        let _ = app.update(sent(&[1], None));
+        assert!(of(&app, 1).is_none() && of(&app, 2).is_some());
+
+        app.show_home(user(), Link::Offline, None);
+        assert!(of(&app, 2).is_none());
+        // Late, from the sign-in before.
+        let _ = app.update(sent(&[1], picture));
+        assert!(of(&app, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_choice_about_pictures_is_saved_and_outlives_a_sign_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_updates, mut app) = with_followers(3).await;
+        app.picture_setting = OtherPictures::at(folder.path());
+        for shown in [false, true, false] {
+            let _ = app.update(Message::ShowPictures(shown));
+            assert_eq!(app.shows_pictures, shown);
+            assert_eq!(app.unsaved_pictures, None);
+            assert_eq!(OtherPictures::at(folder.path()).are_shown(), shown);
+        }
+        app.sign_out_locally(None);
+        assert!(!app.shows_pictures);
+
+        // Still followed until Nodyn closes if it cannot be saved.
+        app.picture_setting = OtherPictures::at(std::path::Path::new("/dev/null"));
+        let _ = app.update(Message::ShowPictures(true));
+        assert!(app.shows_pictures && app.unsaved_pictures.is_some());
     }
 }

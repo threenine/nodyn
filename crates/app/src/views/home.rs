@@ -3,6 +3,7 @@
 
 use cosmic::iced::Length;
 use cosmic::iced::core::image::Handle;
+use cosmic::iced::widget::sensor;
 use cosmic::prelude::*;
 use cosmic::widget;
 
@@ -10,7 +11,8 @@ use nodyn_core::profile::PersonKey;
 
 use super::people::Summary;
 use super::{
-    List, Reach, Signer, UserRelays, account, feed, notes, people, people_panel, profile, relation,
+    List, PictureSwitch, Reach, Signer, UserRelays, account, feed, notes, people, people_panel,
+    profile, relation,
 };
 use crate::app::{Link, Message};
 use crate::checking::Checking;
@@ -23,7 +25,7 @@ use crate::widgets::{Person, Whose, card, panel, toolbar, toolbar_width};
 
 /// The narrowest content with a right column: a 900px window, less the 16px libcosmic
 /// takes for its borders and padding.
-const WIDE: f32 = 884.0;
+pub const WIDE: f32 = 884.0;
 const GAP: f32 = 12.0;
 /// How the space is shared between the main area and the right column.
 const MAIN: u16 = 123;
@@ -95,6 +97,7 @@ pub struct Known<'a> {
     pub followers: &'a Followers,
     pub relays: UserRelays<'a>,
     pub checking: &'a Checking,
+    pub pictures: PictureSwitch<'a>,
 }
 
 /// The whole window below the header. `error` shows above the main area, or above the panel
@@ -128,7 +131,7 @@ pub fn home<'a>(
     };
     // Measures the space rather than using libcosmic's window width, which is not adjusted
     // for `COSMIC_SCALE`.
-    widget::responsive(move |size| {
+    let window = widget::responsive(move |size| {
         let wide = size.width >= WIDE;
         let height = size.height - BOTTOM;
         // There is nothing to close when the selected profile is always beside its list.
@@ -206,8 +209,9 @@ pub fn home<'a>(
             .push(widget::container(main).width(Length::FillPortion(MAIN)))
             .push_maybe(right.map(|r| widget::container(r).width(Length::FillPortion(RIGHT))))
             .into()
-    })
-    .into()
+    });
+    // The app has to know whether there is a right column too.
+    sensor(window).on_resize(Message::Resized).into()
 }
 
 fn feed_area<'a>(known: Known<'a>, reach: Reach<'a>, width: f32) -> Element<'a, Message> {
@@ -242,13 +246,20 @@ fn open_panel<'a>(
         whose: if key == user {
             Whose::User(known.picture)
         } else {
-            Whose::SomeoneElse
+            Whose::SomeoneElse(known.people.picture(key))
         },
     };
     let (title, content) = match panel {
         Panel::Account => (
             "Account",
-            account(person(user), copied, link, known.relays, wide),
+            account(
+                person(user),
+                copied,
+                link,
+                known.relays,
+                known.pictures,
+                wide,
+            ),
         ),
         Panel::Profile(key) => {
             let follows = known.followers.all().contains(&key);

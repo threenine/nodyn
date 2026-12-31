@@ -42,7 +42,7 @@ fn read(folder: &Path, address: &Address) -> Option<SavedPicture> {
     // A time in the future means the clock was wrong.
     let age = modified.and_then(|time| time.elapsed().ok());
     Some(SavedPicture {
-        picture: Picture::from_png(png)?,
+        picture: Picture::from_png(png, Picture::SIZE)?,
         is_old: age.is_none_or(|age| age >= FRESH),
     })
 }

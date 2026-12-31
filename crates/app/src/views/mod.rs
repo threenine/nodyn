@@ -11,12 +11,12 @@ mod profile;
 mod relays;
 mod sign_in;
 
-pub use account::UserRelays;
 use account::account;
+pub use account::{PictureSwitch, UserRelays};
 use checking::{Below, Reach, Signer};
 use feed::feed;
 pub use feed::list_id as feed_list_id;
-pub use home::{Home, Known, Panel, View, home};
+pub use home::{Home, Known, Panel, View, WIDE, home};
 pub use notes::list_id as notes_list_id;
 use notes::notes;
 use people::{List, people, people_panel};

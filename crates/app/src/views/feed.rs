@@ -176,7 +176,7 @@ fn note_view<'a>(
         key: *key,
         profile: people.profile(*key),
         // The user's own notes are not in the feed.
-        whose: Whose::SomeoneElse,
+        whose: Whose::SomeoneElse(people.picture(*key)),
     };
     let id = Id::new(format!("note-{}-author", note.number));
     let open = Message::OpenMention(*key, id.clone(), note.number);

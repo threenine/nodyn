@@ -27,7 +27,7 @@ use super::recorder::{Record, Recorder};
 use super::relay_list::Choice;
 use super::{
     About, Ask, Connection, Reader, ReaderSettings, RelayAddress, RelayFailure, RelayRole,
-    RelayState, Request, RequestId, Unavailable, Update, picture, relay_list,
+    RelayState, Request, RequestId, Unavailable, Update, others, picture, relay_list,
 };
 use crate::picture::Network;
 use crate::profile::PersonKey;
@@ -102,9 +102,16 @@ async fn run(
     // Stopped with this task.
     let mut pictures = JoinSet::new();
     pictures.spawn(picture::download(
-        network,
-        wanted,
+        network.clone(),
+        wanted.own,
         retry_picture.clone(),
+        recorder.records.clone(),
+    ));
+    let retry_others = Arc::new(Notify::new());
+    pictures.spawn(others::download(
+        network,
+        wanted.others,
+        retry_others.clone(),
         recorder.records.clone(),
     ));
 
@@ -139,6 +146,7 @@ async fn run(
                 reading.ask(id, ask).await;
                 if reconnect {
                     retry_picture.notify_one();
+                    retry_others.notify_one();
                 }
                 if reconnect && lookup.is_none() && reading.needs_lookup() {
                     lookup = Some(find(reading.source.relays()));
@@ -191,6 +199,8 @@ impl Reading {
                 Source::Unavailable => self.source = Source::Unknown(Vec::new()),
                 Source::Unknown(_) => {}
             },
+            Ask::PicturesOf(people) => recorder.show_pictures_of(id, people),
+            Ask::OthersPictures(shown) => recorder.show_others_pictures(id, shown),
             Ask::SaveChecked(of, time) => recorder.record(Record::Checked(of, time)),
         }
     }

@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
 
 use super::followers::Lists;
+use super::others::{Others, Wanted};
 use super::{
     Event, Follower, FollowerSearch, RelayFailure, RelayState, RequestId, Unavailable, Update,
 };
@@ -52,6 +53,8 @@ pub(super) enum Record {
     Checked(NotesOf, u64),
     /// The user's picture has been downloaded from here.
     Picture { address: Address, picture: Picture },
+    /// Another person's picture has been downloaded from here.
+    OthersPicture { address: Address, picture: Picture },
     /// A newer relay list to save.
     RelayList(Box<NostrEvent>),
     /// Reading starts on these relays. Relays asked before now will not answer.
@@ -66,6 +69,17 @@ enum Begin {
     /// Notes by the people the user follows.
     Feed,
     Followers,
+    /// These people are near the view, so their pictures are needed.
+    PicturesOf(Vec<PersonKey>),
+    /// Whether to show other people's pictures.
+    OthersPictures(bool),
+}
+
+/// Where the recorder says what is to be downloaded.
+pub(super) struct WantedPictures {
+    /// The user's own, if it has to be. That changes with their profile.
+    pub own: watch::Receiver<Option<Address>>,
+    pub others: watch::Receiver<Wanted>,
 }
 
 /// The way to the recorder. It stops when every clone of `records` is gone.
@@ -77,17 +91,18 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    /// Starts the recorder. Returns it with the user's saved relay list, and where the picture is
-    /// that has to be downloaded, if there is one. That changes with the user's profile.
+    /// Starts the recorder. Returns it with the user's saved relay list, and what has to be
+    /// downloaded.
     pub async fn start(
         accounts: Accounts,
         user: PublicKey,
         updates: UnboundedSender<Update>,
-    ) -> (Self, Option<NostrEvent>, watch::Receiver<Option<Address>>) {
+    ) -> (Self, Option<NostrEvent>, WantedPictures) {
         let (begins, begins_receiver) = mpsc::unbounded_channel();
         let (records, records_receiver) = mpsc::unbounded_channel();
         let (list_sender, list) = oneshot::channel();
-        let (wanted_picture, wanted) = watch::channel(None);
+        let (wanted_picture, own) = watch::channel(None);
+        let (other_pictures, others) = Others::new(updates.clone());
         // Not aborted with the reader. It ends by itself after the step it is on, so the
         // database is never deleted while SQLite is still using it.
         tokio::spawn(async move {
@@ -104,6 +119,7 @@ impl Recorder {
                 picture_address: None,
                 has_picture: false,
                 wanted_picture,
+                other_pictures,
                 followers,
                 database,
                 updates,
@@ -115,7 +131,7 @@ impl Recorder {
         (
             Self { begins, records },
             list.await.unwrap_or_default(),
-            wanted,
+            WantedPictures { own, others },
         )
     }
 
@@ -133,6 +149,16 @@ impl Recorder {
     /// Answers a search for followers with those already known.
     pub fn begin_followers(&self, id: RequestId) {
         let _ = self.begins.send((id, Begin::Followers));
+    }
+
+    /// Shows pictures of these people, and stops looking for others.
+    pub fn show_pictures_of(&self, id: RequestId, people: Vec<PersonKey>) {
+        let _ = self.begins.send((id, Begin::PicturesOf(people)));
+    }
+
+    /// Turns other people's pictures on or off.
+    pub fn show_others_pictures(&self, id: RequestId, shown: bool) {
+        let _ = self.begins.send((id, Begin::OthersPictures(shown)));
     }
 
     pub fn record(&self, record: Record) {
@@ -157,7 +183,8 @@ struct Recording {
     has_picture: bool,
     /// The same address if it has to be downloaded from.
     wanted_picture: watch::Sender<Option<Address>>,
-    // Dropped before the database, whose lock lets the folder be deleted.
+    // These two are dropped before the database, whose lock lets the folder be deleted.
+    other_pictures: Others,
     followers: Followers,
     database: Database,
     updates: UnboundedSender<Update>,
@@ -180,8 +207,8 @@ impl Recording {
                 // The app has stopped reading. What is still waiting can be fetched again.
                 () = self.updates.closed() => return,
                 Some((id, begin)) = begins.recv() => {
+                    has_begun |= !matches!(begin, Begin::PicturesOf(_) | Begin::OthersPictures(_));
                     self.begin(id, begin).await;
-                    has_begun = true;
                     continue;
                 }
                 record = records.recv() => record,
@@ -245,6 +272,14 @@ impl Recording {
                 let follows = known.iter().filter(|(_, list)| list.follows);
                 let people = follows.map(|(person, _)| (*person, true)).collect();
                 self.send_followers(request, people);
+                return;
+            }
+            Begin::PicturesOf(people) => {
+                self.other_pictures.show(people, &mut self.database).await;
+                return;
+            }
+            Begin::OthersPictures(shown) => {
+                self.other_pictures.turn(shown, &mut self.database).await;
                 return;
             }
         };
@@ -328,6 +363,9 @@ impl Recording {
                     self.send(Update::Picture(Some(picture)));
                 }
             }
+            Record::OthersPicture { address, picture } => {
+                self.other_pictures.downloaded(address, picture).await;
+            }
             Record::RelayList(list) => {
                 self.save(&list).await;
             }
@@ -362,8 +400,14 @@ impl Recording {
         match self.database.save(event).await {
             Saved::Kept { deleted } => {
                 let is_own = event.pubkey == self.user;
-                if is_own && (event.kind == Kind::Metadata || !deleted.is_empty()) {
-                    self.profile_changed().await;
+                if event.kind == Kind::Metadata || !deleted.is_empty() {
+                    if is_own {
+                        self.profile_changed().await;
+                    } else {
+                        let person = PersonKey::from_nostr(event.pubkey);
+                        let database = &mut self.database;
+                        self.other_pictures.profile_changed(person, database).await;
+                    }
                 }
                 if !deleted.is_empty() {
                     self.send(Update::Deleted(

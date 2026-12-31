@@ -116,7 +116,7 @@ fn replies_say_who_they_answer() {
         answer(5, &unknown, ""),
     ];
     let (mut shown, mut screen) = Shown::new(USUAL, with(&authors(), &events));
-    shown.feed.show(Tab::Replies);
+    shown.feed.show(Tab::Replies, None);
     let name = format!("Replying to {}", b.short_npub());
     for text in [
         "Replying to themselves",
@@ -357,7 +357,7 @@ async fn a_saved_feed_says_that_it_is() {
     shown.feed.checking = checked(&relays, &[Err(RelayFailure::Unreachable)], None).await;
     let line = "Your relays could not be reached. These notes were saved on this computer.";
     assert!(screen.text(shown.view(), line).is_some());
-    shown.feed.show(Tab::Replies);
+    shown.feed.show(Tab::Replies, None);
     let none = "No replies found so far.";
     assert!(screen.text(shown.view(), none).is_some());
 }
@@ -412,4 +412,33 @@ fn time_scrolling_the_feed() {
         screen.events(shown.view(), []);
     }
     eprintln!("each new note: {:?}", start.elapsed() / 100);
+}
+
+#[test]
+fn authors_pictures_show_in_both_tabs_and_move_nothing() {
+    let [a, b] = authors();
+    let unknown = event(99, 0, "").id;
+    let answer = Event {
+        author: a.to_hex(),
+        ..reply(3, NOON, &unknown, "")
+    };
+    let events = [by(a, 1, NOON, "One"), by(b, 2, NOON - 60, "Two"), answer];
+    let side = nodyn_core::picture::Picture::SMALL;
+    let magenta = [255, 0, 255, 255].repeat(side as usize * side as usize);
+    let picture = cosmic::iced::core::image::Handle::from_rgba(side, side, magenta);
+    for size in [SMALLEST, USUAL] {
+        let (mut shown, mut screen) = Shown::new(size, with(&authors(), &events));
+        // Tall enough for both notes.
+        screen.size.height = 700.0;
+        for (tab, text) in [(Tab::Notes, "Two"), (Tab::Replies, "Replying to a note")] {
+            shown.feed.show(tab, None);
+            shown.people = People::default();
+            let before = screen.text(shown.view(), text);
+            assert!(before.is_some());
+            assert_eq!(screen.count_pixels(shown.view(), [255, 0, 255]), 0);
+            shown.people.set_picture(vec![a], Some(&picture));
+            assert_eq!(screen.count_pixels(shown.view(), [255, 0, 255]), 36 * 36);
+            assert_eq!(screen.text(shown.view(), text), before);
+        }
+    }
 }

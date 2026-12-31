@@ -1,6 +1,6 @@
 //! One account's database, on top of `nostr-sqlite`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::DirBuilder;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -15,6 +15,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::{Accounts, NotesOf, SavedPicture, picture, remove_database};
 use crate::picture::{Address, Picture};
+use crate::profile::PersonKey;
 
 const FILE_NAME: &str = "events.sqlite3";
 
@@ -162,6 +163,19 @@ impl Database {
         let filter = Filter::new().author(self.user).kind(Kind::Metadata);
         let profile = self.find(filter.limit(1)).await.into_iter().next()?;
         Address::in_profile(&profile.content)
+    }
+
+    /// Where these people's pictures are, by their newest saved profiles. Those without one are left
+    /// out.
+    pub async fn picture_addresses(&mut self, people: &[PersonKey]) -> HashMap<PersonKey, Address> {
+        let authors = people.iter().copied().map(PersonKey::to_nostr);
+        let filter = Filter::new().authors(authors).kind(Kind::Metadata);
+        let profiles = self.find(filter.limit(people.len())).await;
+        let address = |profile: Event| {
+            let address = Address::in_profile(&profile.content)?;
+            Some((PersonKey::from_nostr(profile.pubkey), address))
+        };
+        profiles.into_iter().filter_map(address).collect()
     }
 
     /// The saved picture, if it came from `address`. Any other is deleted.
