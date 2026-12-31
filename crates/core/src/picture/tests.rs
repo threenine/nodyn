@@ -488,7 +488,7 @@ fn a_picture_keeps_its_middle_and_loses_its_corners() {
     assert_eq!(pixel(&picture, 64, 0)[3], 255);
 
     let same = Picture::from_png(&picture.to_png().unwrap(), Picture::SIZE).unwrap();
-    assert!(same == picture);
+    assert_eq!(same, picture);
 }
 
 #[test]

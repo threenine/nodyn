@@ -161,7 +161,7 @@ async fn each_follower_counts_once_by_their_newest_list() {
         let (found, ..) = search_once(&user, &order, &in_memory()).await;
         assert_eq!(found.followers, sorted([&twice, &two_lists, &came_back]));
         assert_eq!(found.search, Some(checked(2, 2)));
-        assert!(found.saved.is_empty());
+        assert_eq!(found.saved, []);
     }
 }
 
@@ -184,7 +184,7 @@ async fn write_relays_are_only_asked_for_newer_lists() {
     assert!(read.filters().iter().all(is_search));
 
     let (found, ..) = search_once(&user, &[(&write, "write")], &in_memory()).await;
-    assert!(found.followers.is_empty());
+    assert_eq!(found.followers, []);
     assert_eq!(found.search, Some(checked(0, 0)));
 }
 
@@ -327,7 +327,7 @@ async fn a_failed_relay_is_searched_from_the_same_place_next_time() {
     assert_eq!(found.search, Some(checked(1, 3)));
     for relay in [&dropping, &refusing] {
         let filters = asked(relay);
-        assert!(!filters.is_empty());
+        assert_ne!(filters, []);
         assert!(filters.iter().all(|f| is_search(f) && f.since.is_none()));
     }
 }

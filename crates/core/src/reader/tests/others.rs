@@ -177,7 +177,7 @@ async fn only_people_near_the_view_are_downloaded_and_only_once() {
     // Away and back again, and the same after a restart.
     reader(&session).show_pictures_of(vec![]);
     reader(&session).show_pictures_of(o.keys([1, 3]));
-    assert!(o.pictures(&mut session).await.is_empty());
+    assert_eq!(o.pictures(&mut session).await, []);
     session.stop(&o.f.accounts, &o.f.keys).await;
     let mut session = o.f.start_offline().await;
     while session.reader.is_none() {
@@ -263,7 +263,7 @@ async fn a_newer_profile_changes_the_picture_and_an_older_one_does_not() {
 
     o.publish(0, 5, "/blue");
     o.publish_content(1, 20, "{}");
-    assert!(o.profiles(&mut session).await.is_empty());
+    assert_eq!(o.profiles(&mut session).await, []);
 
     o.publish(0, 20, "/blue");
     assert_eq!(o.profiles(&mut session).await, [(vec![0], None)]);
@@ -274,7 +274,7 @@ async fn a_newer_profile_changes_the_picture_and_an_older_one_does_not() {
     o.publish_content(0, 30, r#"{"name":"o"}"#);
     assert_eq!(o.profiles(&mut session).await, [(vec![0], None)]);
     reader(&session).show_pictures_of(o.keys([0, 1]));
-    assert!(o.pictures(&mut session).await.is_empty());
+    assert_eq!(o.pictures(&mut session).await, []);
     assert_eq!(o.paths(), ["/0", "/blue"]);
 }
 
@@ -301,7 +301,7 @@ async fn a_failed_one_is_tried_again_only_when_asked() {
     let mut session = o.start().await;
     for _ in 0..2 {
         reader(&session).show_pictures_of(o.keys([0]));
-        assert!(o.pictures(&mut session).await.is_empty());
+        assert_eq!(o.pictures(&mut session).await, []);
         reader(&session).show_pictures_of(vec![]);
     }
     assert_eq!(o.paths(), ["/later"]);
@@ -345,7 +345,7 @@ async fn turning_them_off_stops_downloads_and_deletes_the_rest() {
     assert_eq!(o.picture(&mut session).await, (vec![0], None));
     reader(&session).show_pictures_of(o.keys([0, 1, 2]));
     sleep(2 * LONG).await;
-    assert!(o.pictures(&mut session).await.is_empty());
+    assert_eq!(o.pictures(&mut session).await, []);
     assert_eq!(o.paths().len(), 2);
     assert!(!o.file().exists());
     session.stop(&o.f.accounts, &o.f.keys).await;
@@ -374,7 +374,7 @@ async fn those_out_of_view_for_longest_are_taken_back() {
     assert_eq!(o.picture(&mut session).await, (vec![1], None));
     // Now there is room, so nobody else goes.
     reader(&session).show_pictures_of(o.keys(3..count));
-    assert!(o.pictures(&mut session).await.is_empty());
+    assert_eq!(o.pictures(&mut session).await, []);
     // Whoever comes back has theirs at once, and the one away for longest goes.
     reader(&session).show_pictures_of(o.keys([0]));
     let mut sent = o.pictures(&mut session).await;
@@ -390,7 +390,7 @@ async fn a_view_of_everyone_at_once_is_cut_short() {
     let mut all: Vec<PersonKey> = (0..MOST_NEAR).map(|_| person(&Keys::generate())).collect();
     all.extend(o.keys([0]));
     reader(&session).show_pictures_of(all.clone());
-    assert!(o.pictures(&mut session).await.is_empty());
+    assert_eq!(o.pictures(&mut session).await, []);
     all.remove(0);
     reader(&session).show_pictures_of(all);
     assert_eq!(o.pictures(&mut session).await.len(), 1);
@@ -414,7 +414,7 @@ async fn an_old_copy_shows_while_it_is_checked() {
     reader(&session).show_pictures_of(o.keys([0]));
     assert_eq!(o.picture(&mut session).await, (vec![0], Some(RED)));
     assert_eq!(o.picture(&mut session).await, (vec![0], Some(BLUE)));
-    assert!(o.pictures(&mut session).await.is_empty());
+    assert_eq!(o.pictures(&mut session).await, []);
     assert_eq!(o.paths().len(), 2);
 }
 

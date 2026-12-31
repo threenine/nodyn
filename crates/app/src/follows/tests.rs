@@ -66,7 +66,7 @@ fn a_deleted_list_goes() {
     follows.delete(&["other".into()]);
     assert_eq!(follows.nobody(), None);
     follows.delete(&["3-1".into()]);
-    assert!(follows.listing.everyone().is_empty());
+    assert_eq!(follows.listing.everyone(), []);
     assert_eq!(follows.nobody(), Some(Nobody::Looking));
 }
 
