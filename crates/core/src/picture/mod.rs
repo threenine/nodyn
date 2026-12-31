@@ -1,9 +1,10 @@
-//! The signed-in user's own profile picture.
+//! Profile pictures: the signed-in user's own, and other people's.
 //!
-//! Its host is one the user chose, but it still learns their network address, so this is the only
-//! picture that Nodyn loads. The reader finds the address in the user's own profile, downloads the
-//! file and hands over a finished [`Picture`]. No address ever leaves this crate, so no view can
-//! load one.
+//! Whoever hosts one learns the user's network address. The user chose the host of their own, but
+//! anyone can be the host of someone else's, so those can be turned off: see
+//! [`other_pictures`](crate::other_pictures). The reader finds each address in that person's
+//! profile, downloads the file and hands over a finished [`Picture`]. No address ever leaves this
+//! crate, so no view can load one.
 //!
 //! The file can hold anything, so everything about it is limited: see [`Picture::make`] and
 //! `Network::download`.
@@ -32,8 +33,8 @@ const LONGEST_SIDE: u32 = 8192;
 /// The most memory for opening one, in bytes.
 const MOST_MEMORY: u64 = 128 * 1024 * 1024;
 
-/// Where the user's picture is. Only an address that may be loaded can be one of these.
-#[derive(Clone, PartialEq, Eq)]
+/// Where someone's picture is. Only an address that may be loaded can be one of these.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Address(Url);
 
 impl Address {
@@ -83,21 +84,31 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// The width and height in pixels. Enough for the largest avatar on a screen at three times
-    /// the usual scale.
+    /// The width and height of the user's own, in pixels. Enough for the largest avatar on a screen
+    /// at three times the usual scale.
     pub const SIZE: u32 = 256;
+    /// The same for other people's. Enough for twice the usual scale. There are many, so they are
+    /// smaller to save memory.
+    pub const SMALL: u32 = 144;
     /// How round the corners are, as a part of the width.
     pub const CORNER: f32 = 0.25;
 
     /// Takes pixels laid out as [`Self::pixels`] gives them. `None` if there are too few or too
-    /// many.
+    /// many
+    /// for a picture this wide.
     #[must_use]
-    pub fn from_pixels(pixels: Vec<u8>) -> Option<Self> {
-        if pixels.len() != Self::SIZE as usize * Self::SIZE as usize * 4 {
+    pub fn from_pixels(side: u32, pixels: Vec<u8>) -> Option<Self> {
+        if pixels.len() != side as usize * side as usize * 4 {
             return None;
         }
-        let image = Arc::new(RgbaImage::from_raw(Self::SIZE, Self::SIZE, pixels)?);
+        let image = Arc::new(RgbaImage::from_raw(side, side, pixels)?);
         Some(Self { image })
+    }
+
+    /// The width, which is also the height, in pixels.
+    #[must_use]
+    pub fn side(&self) -> u32 {
+        self.image.width()
     }
 
     /// The pixels from the top left: red, green, blue and opacity, one byte each.
@@ -106,15 +117,15 @@ impl Picture {
         self.image.as_raw()
     }
 
-    /// Makes one from a downloaded file. `None` if it is not a picture of a supported type, is
+    /// Makes one this wide from a downloaded file. `None` if it is not a picture of a supported type, is
     /// damaged or is too large. Takes up to half a second, so call it off the main threads.
-    pub(crate) fn make(file: &[u8]) -> Option<Self> {
+    pub(crate) fn make(file: &[u8], side: u32) -> Option<Self> {
         let mut decoder = decoder(file)?;
         // Few pictures say, and a mistake in it should not cost the user the picture.
         let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         let picture = DynamicImage::from_decoder(decoder).ok()?;
         // The middle square is the same whichever way it is turned, so turn the small one.
-        let mut picture = picture.resize_to_fill(Self::SIZE, Self::SIZE, FilterType::Triangle);
+        let mut picture = picture.resize_to_fill(side, side, FilterType::Triangle);
         picture.apply_orientation(turn);
         let mut image = picture.into_rgba8();
         round_corners(&mut image);
@@ -130,10 +141,10 @@ impl Picture {
         Some(png.into_inner())
     }
 
-    /// Reads back what [`Self::to_png`] made.
-    pub(crate) fn from_png(png: &[u8]) -> Option<Self> {
+    /// Reads back what [`Self::to_png`] made of one this wide.
+    pub(crate) fn from_png(png: &[u8], side: u32) -> Option<Self> {
         let decoder = decoder(png)?;
-        if decoder.dimensions() != (Self::SIZE, Self::SIZE) {
+        if decoder.dimensions() != (side, side) {
             return None;
         }
         let image = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
@@ -178,7 +189,7 @@ fn decoder(file: &[u8]) -> Option<impl ImageDecoder + '_> {
     clippy::cast_sign_loss
 )]
 fn round_corners(image: &mut RgbaImage) {
-    let size = Picture::SIZE as f32;
+    let size = image.width() as f32;
     let radius = size * Picture::CORNER;
     // How far into a corner's square a pixel's middle is.
     let into = |place: u32| {

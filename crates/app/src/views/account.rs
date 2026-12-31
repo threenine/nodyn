@@ -17,13 +17,23 @@ pub struct UserRelays<'a> {
     pub unavailable: Option<Unavailable>,
 }
 
-/// Who is signed in, whether their signer can be reached, their relays and Sign out. `wide` is
+/// Whether other people's pictures are shown.
+#[derive(Clone, Copy)]
+pub struct PictureSwitch<'a> {
+    pub on: bool,
+    /// Why the last change was not saved, if it was not.
+    pub unsaved: Option<&'a str>,
+}
+
+/// Who is signed in, whether their signer can be reached, their relays, the switch for pictures and
+/// Sign out. `wide` is
 /// whether there is room for a relay's role beside its address.
 pub fn account<'a>(
     user: Person<'a>,
     copied: bool,
     link: &Link,
     relays: UserRelays<'a>,
+    pictures: PictureSwitch<'a>,
     wide: bool,
 ) -> Element<'a, Message> {
     let who = widget::Column::new()
@@ -38,8 +48,8 @@ pub fn account<'a>(
         .push(widget::button::destructive("Sign out").on_press(Message::SignOut))
         .push(
             widget::text::caption(
-                "Removes this sign-in and everything Nodyn saved from your relays from this \
-                 computer. Your notes stay on your relays.",
+                "Removes this sign-in, and everything Nodyn saved from your relays and the \
+                 pictures it saved, from this computer. Your notes stay on your relays.",
             )
             .class(theme::SECONDARY_TEXT),
         );
@@ -52,6 +62,7 @@ pub fn account<'a>(
                 .add(signer(link)),
         )
         .push(self::relays(relays, wide))
+        .push(self::pictures(pictures))
         .push(sign_out)
         .into()
 }
@@ -88,6 +99,25 @@ fn signer<'a>(link: &Link) -> Element<'a, Message> {
                     .wrap(),
             )
             .into(),
+    }
+}
+
+fn pictures(pictures: PictureSwitch<'_>) -> Element<'_, Message> {
+    let switch = widget::settings::item::builder("Show other people's profile pictures")
+        .description(
+            "Their picture hosts can see your IP address and that you use Nodyn. Anyone who \
+             follows you can choose such a host.",
+        )
+        .toggler(pictures.on, Message::ShowPictures);
+    let unsaved = pictures.unsaved.map(|why| {
+        widget::text::body(format!(
+            "This choice could not be saved, so it lasts only until Nodyn closes. {why}"
+        ))
+    });
+    let section = widget::settings::section().title("Pictures").add(switch);
+    match unsaved {
+        Some(unsaved) => section.add(unsaved).into(),
+        None => section.into(),
     }
 }
 

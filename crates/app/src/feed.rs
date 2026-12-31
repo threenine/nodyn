@@ -5,6 +5,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -18,6 +19,7 @@ use nodyn_core::store::NotesOf;
 
 use crate::checking::Checking;
 use crate::notes::{Answers, Asked, NEAR_END, Note, NoteNumber, Older, Tab, zoned};
+use crate::people::in_view;
 use crate::widgets::Scroll;
 
 const NOTE: u16 = 1;
@@ -150,6 +152,8 @@ pub struct Feed {
     pub checking: Checking,
     /// The last row in view.
     seen: usize,
+    /// The rows in view.
+    in_view: Range<usize>,
     pub tab: Tab,
     /// The note whose text was copied last.
     pub copied: Option<NoteNumber>,
@@ -173,6 +177,7 @@ impl Default for Feed {
             last_asked: None,
             checking: Checking::new(NotesOf::Followed),
             seen: 0,
+            in_view: 0..0,
             tab: Tab::default(),
             copied: None,
             scroll: Scroll::default(),
@@ -365,9 +370,10 @@ impl Feed {
         self.checking.finished(request, relays, unavailable)
     }
 
-    /// The last row in view is now this one.
-    pub fn seen(&mut self, row: usize, reader: Option<&Reader>) {
-        self.seen = row;
+    /// These rows are in view now.
+    pub fn seen(&mut self, rows: Range<usize>, reader: Option<&Reader>) {
+        self.seen = rows.end.saturating_sub(1);
+        self.in_view = rows;
         if let Some(reader) = reader {
             self.ask(reader);
         }
@@ -455,6 +461,15 @@ impl Feed {
             .collect()
     }
 
+    /// Who wrote the notes in view, or a few rows below.
+    pub fn authors_in_view(&self) -> impl Iterator<Item = PersonKey> {
+        let rows = in_view(self.rows(), Some(self.in_view.clone()));
+        rows.iter().filter_map(|row| match row {
+            Row::Note { index, .. } => Some(self.all[*index].author),
+            Row::Day(_) => None,
+        })
+    }
+
     /// Who a note answers. `None` if it is not a reply.
     pub fn answers(&self, entry: &FeedNote) -> Option<Answers> {
         let reply = entry.note.read.reply.as_ref()?;
@@ -472,15 +487,19 @@ impl Feed {
         })
     }
 
-    pub fn show(&mut self, tab: Tab) {
+    pub fn show(&mut self, tab: Tab, reader: Option<&Reader>) {
         if self.tab != tab {
             self.tab = tab;
             self.go_to_top();
+        }
+        if let Some(reader) = reader {
+            self.ask(reader);
         }
     }
 
     fn go_to_top(&mut self) {
         self.seen = 0;
+        self.in_view = 0..self.in_view.len();
         self.scroll.to_top();
         self.changed();
     }

@@ -300,7 +300,7 @@ fn only_profiles_near_the_view_are_needed() {
         (199, 100, 300),
         (1999, 1900, 2000),
     ] {
-        listing.seen(seen);
+        listing.seen(0..seen + 1);
         assert_eq!(listing.needed().first(), Some(&person(from)), "{seen}");
         assert_eq!(listing.needed().last(), Some(&person(to - 1)), "{seen}");
     }
@@ -310,7 +310,7 @@ fn only_profiles_near_the_view_are_needed() {
     listing.search(" ".into());
     assert_eq!(listing.needed().len(), 100);
     // A shorter list may arrive before the view changes.
-    listing.seen(1500);
+    listing.seen(1480..1501);
     listing.set(vec![person(1)]);
     assert!(listing.needed().is_empty());
 }

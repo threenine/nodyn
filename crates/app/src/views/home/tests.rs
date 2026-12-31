@@ -66,6 +66,10 @@ fn known(people: &People) -> Known<'_> {
     Known {
         people,
         picture: None,
+        pictures: PictureSwitch {
+            on: true,
+            unsaved: None,
+        },
         notes: no_notes(),
         feed: Box::leak(Box::default()),
         follows: no_follows(),
@@ -190,7 +194,7 @@ fn toolbar_labels_fit_the_smallest_window() {
 
 #[test]
 fn account_controls_fit_the_narrowest_window() {
-    let size = Size::new(SMALLEST.width, 700.0);
+    let size = TALL;
     let mut ui = ui(size, ACCOUNT_OPEN, None);
     for text in ["Copy", "Try again", "Sign in again", "Sign out", "Close"] {
         let bounds = in_window(&mut ui, size, text);
@@ -306,7 +310,7 @@ fn a_person_row_says_which_row_opened_the_profile() {
     let person = Person {
         key: key(9),
         profile: None,
-        whose: Whose::SomeoneElse,
+        whose: Whose::SomeoneElse(None),
     };
     let size = Size::new(300.0, 60.0);
     let long = "W".repeat(100);
@@ -525,8 +529,8 @@ fn the_account_panel_explains_changing_a_profile_and_signing_out() {
     let mut ui = account_with(TALL, &[], None);
     for text in [
         "To change your profile, use your Diogel signer app.",
-        "Removes this sign-in and everything Nodyn saved from your relays from this computer. \
-         Your notes stay on your relays.",
+        "Removes this sign-in, and everything Nodyn saved from your relays and the pictures it \
+         saved, from this computer. Your notes stay on your relays.",
     ] {
         in_window(&mut ui, TALL, text);
     }
@@ -566,5 +570,34 @@ fn the_signer_is_mentioned_once_and_not_while_connecting_at_startup() {
         // The panel says it instead.
         let panel = Some(Panel::Account);
         assert!(!shown(&Link::Offline, Home { panel, ..state }));
+    }
+}
+
+#[test]
+fn the_account_panel_has_a_switch_for_other_peoples_pictures() {
+    const SWITCH: &str = "Show other people's profile pictures";
+    for (size, on) in [(TALL, true), (Size::new(1264.0, 1200.0), false)] {
+        let show = |unsaved| {
+            let known = Known {
+                pictures: PictureSwitch { on, unsaved },
+                ..known(nobody())
+            };
+            let view = home(ACCOUNT_OPEN, user(), &Link::Offline, known, None);
+            Ui::with_size(settings(), size, view)
+        };
+        let mut ui = show(None);
+        in_window(&mut ui, size, SWITCH);
+        in_window(&mut ui, size, "Sign out");
+        ui.click(label(SWITCH)).unwrap();
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::ShowPictures(to) if *to != on)),
+            "{messages:?}"
+        );
+        let why = "This choice could not be saved, so it lasts only until Nodyn closes. No room.";
+        assert!(!shows(&mut show(None), why));
+        in_window(&mut show(Some("No room.")), size, why);
     }
 }

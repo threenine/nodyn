@@ -8,24 +8,24 @@ use image::ImageFormat;
 use super::*;
 use crate::picture::tests::{Reply, TestWeb, colour, plain};
 
-const RED: [u8; 3] = [255, 0, 0];
-const BLUE: [u8; 3] = [0, 0, 255];
+pub(super) const RED: [u8; 3] = [255, 0, 0];
+pub(super) const BLUE: [u8; 3] = [0, 0, 255];
 const DAY: Duration = Duration::from_hours(24);
 
 /// A user with a relay that has their profile, and a web server for pictures.
-struct Fixture {
-    keys: Keys,
-    web: TestWeb,
+pub(super) struct Fixture {
+    pub(super) keys: Keys,
+    pub(super) web: TestWeb,
     /// What the relay has.
-    events: Arc<Mutex<Vec<NostrEvent>>>,
+    pub(super) events: Arc<Mutex<Vec<NostrEvent>>>,
     _relay: TestRelay,
-    sign_in: TestRelay,
-    folder: tempfile::TempDir,
-    accounts: Accounts,
+    pub(super) sign_in: TestRelay,
+    pub(super) folder: tempfile::TempDir,
+    pub(super) accounts: Accounts,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let keys = Keys::generate();
         let web = TestWeb::start().await;
         web.at("/red.png", Reply::file(&plain(RED, ImageFormat::Png)));
@@ -46,7 +46,7 @@ impl Fixture {
     }
 
     /// Publishes a profile with its picture at this path of the web server.
-    fn publish(&self, time: u64, path: &str) {
+    pub(super) fn publish(&self, time: u64, path: &str) {
         let content = format!(r#"{{"name":"me","picture":"{}"}}"#, self.web.url(path));
         self.publish_content(time, &content);
     }
@@ -56,19 +56,19 @@ impl Fixture {
         self.events.lock().unwrap().push(event);
     }
 
-    fn start(&self) -> Session {
+    pub(super) fn start(&self) -> Session {
         self.start_with(&self.sign_in.url, self.web.network())
     }
 
     /// Starts with no relay and no web server to be reached.
-    async fn start_offline(&self) -> Session {
+    pub(super) async fn start_offline(&self) -> Session {
         let mut network = self.web.network();
         network.hosts.clear();
         network.allows = |_| false;
         self.start_with(&offline().await, network)
     }
 
-    fn start_with(&self, sign_in: &str, network: Network) -> Session {
+    pub(super) fn start_with(&self, sign_in: &str, network: Network) -> Session {
         let settings = ReaderSettings::new(&self.keys.public_key().to_hex(), [sign_in]).unwrap();
         let updates = read(settings, self.accounts.clone(), TIMEOUTS, network);
         Session {
@@ -89,13 +89,13 @@ impl Fixture {
     }
 }
 
-struct Session {
-    updates: Updates,
-    reader: Option<Reader>,
+pub(super) struct Session {
+    pub(super) updates: Updates,
+    pub(super) reader: Option<Reader>,
 }
 
 impl Session {
-    async fn next(&mut self) -> Update {
+    pub(super) async fn next(&mut self) -> Update {
         let update = next(&mut self.updates).await;
         if let Update::Started(reader) = &update {
             self.reader = Some(reader.clone());
@@ -126,7 +126,7 @@ impl Session {
 
     /// Asks for the user's profile and deletions, and returns the pictures sent until every relay
     /// has answered.
-    async fn check(&mut self) -> Vec<bool> {
+    pub(super) async fn check(&mut self) -> Vec<bool> {
         while self.reader.is_none() {
             self.next().await;
         }
@@ -138,7 +138,7 @@ impl Session {
         self.reader.as_ref().unwrap().request(own(&[0, 5])).unwrap()
     }
 
-    async fn until(&mut self, request: RequestId) -> Vec<bool> {
+    pub(super) async fn until(&mut self, request: RequestId) -> Vec<bool> {
         let mut pictures = Vec::new();
         loop {
             match self.next().await {
@@ -150,7 +150,7 @@ impl Session {
     }
 
     /// Stops reading, and waits until everything is closed.
-    async fn stop(self, accounts: &Accounts, user: &Keys) {
+    pub(super) async fn stop(self, accounts: &Accounts, user: &Keys) {
         drop(self);
         let user = user.public_key().to_hex();
         accounts.remove_all_except(Some(&user)).await.unwrap();

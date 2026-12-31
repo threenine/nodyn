@@ -41,18 +41,30 @@ architecture or branch work.
 - Profiles are read-only: they are changed in the user's signer app. `Profile` leaves out
   `picture`, `banner` and `website`, so no view can load an address someone else chose. Never
   mark a NIP-05 identifier as verified.
-- The one picture Nodyn loads is the signed-in user's own (owner, 2026-12-25), because they chose
-  its host. Everyone else keeps the dots. `nodyn_core::picture` takes the address from the user's
-  own newest saved profile and gives the app only a finished `Picture`, never an address. Keep it
-  so that no view can load one.
+- The only pictures Nodyn loads are profile pictures: the user's own, always, and other people's
+  unless the user has turned them off (owner, 2026-12-31). Never a banner, or a picture in a note.
+  `nodyn_core::reader` takes each address from that person's newest saved profile and gives the app
+  only a finished `Picture`, never an address. Keep it so that no view can load one.
+- A stranger chooses the host of their picture, and can learn from it the user's IP address and
+  when they came into view. So `Reader::show_pictures_of` gets only the people whose avatars are on
+  screen, and up to 10 rows after them (`App::people_on_screen`). Never pass it everyone in a list,
+  as is done for profiles. The reader waits 250 ms before it contacts a host, so that scrolling past
+  someone does not, and downloads 4 at a time.
+- `nodyn_core::other_pictures` holds the switch. The reader keeps to it: it looks up no address but
+  the user's own until the app calls `Reader::show_others_pictures(true)`. Turning it off deletes
+  the saved copies. A setting that cannot be read counts as off.
+- The reader decides which of these pictures the app keeps, up to 300 (`reader/others.rs`), and
+  takes others back with `Update::OthersPicture`. The app only does as it says.
+- One picture is opened at a time (`Network::opening`), because a large one takes 160 MB.
 - Only `https` addresses are used, and only if every network address of the host is public.
   `Network` connects to the address it checked, and checks again after each redirect. Never look a
   name up twice, follow redirects automatically, or add a header that could identify the user. A
   download has limits on bytes, pixels and time. Only tests may change what `Network` allows.
 - A picture's corners are rounded in the saved copy, because iced rounds pictures wrongly when it
   draws without a graphics card.
-- The same address is downloaded from again only when Nodyn starts and the saved copy is 7 days
-  old. After a failure, only `Reader::reconnect` or the next start tries again.
+- The same address is downloaded from again only when the saved copy is 7 days old: the user's own
+  when Nodyn starts, anyone else's when they are on screen. After a failure, only
+  `Reader::reconnect` or the next start tries again.
 - Text other people wrote goes through `nodyn_core::profile` (`Profile` or `note_text`) before it
   is shown. Changing `profile/avatar.rs` gives everyone a new avatar.
 - Notes, the user's own and those in the feed, go through `nodyn_core::notes`, which splits a note
@@ -103,6 +115,7 @@ architecture or branch work.
   `followers.sqlite3` beside it, with the same rules, says who follows the user.
   `checked` beside it holds the time of the last check that a relay answered, and `feed-checked`
   the same for the feed. `picture` holds the address and a small copy of the user's picture.
+  `pictures.sqlite3` holds up to 64 MB of other people's, those shown last.
   It holds the user's own kinds 0, 1, 3, 5 and 10002, other people's kind 0, and kinds 1 and 5 by
   the people the user follows, and never a secret. Add a kind in `Database::keeps` only when a view needs it.
 - Of the notes by followed people, only the newest 5,000 are kept (`FEED_NOTES`), and none by

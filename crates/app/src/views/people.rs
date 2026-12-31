@@ -66,7 +66,7 @@ impl<'a> List<'a> {
             whose: if key == self.user {
                 Whose::User(self.picture)
             } else {
-                Whose::SomeoneElse
+                Whose::SomeoneElse(self.people.picture(key))
             },
         }
     }
@@ -154,7 +154,7 @@ pub fn people<'a>(
                     .into()
             },
         )
-        .on_view(move |row| Message::PeopleSeen(list.view, row))
+        .on_view(move |rows| Message::PeopleSeen(list.view, rows))
         .into()
     };
     // Someone not found yet may be among those still loading.
@@ -278,7 +278,7 @@ pub fn people_panel<'a>(list: List<'a>, summary: Summary) -> Element<'a, Message
                 widget::container(row).padding([0, 8]).into()
             },
         )
-        .on_view(move |row| Message::PeopleSeenBeside(list.view, row))
+        .on_view(move |rows| Message::PeopleSeenBeside(list.view, rows))
         // Those keys are for the main area.
         .without_page_keys()
         .into()

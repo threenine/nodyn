@@ -15,6 +15,21 @@ const BLOCK: usize = 100;
 /// How far from the last row in view a profile may be needed. More than fit in a tall window.
 const NEAR: usize = 40;
 
+/// Pictures are shown for this many rows after those in view. Few, because each one shown tells a
+/// host that the user is here.
+pub const PICTURES_AFTER: usize = 10;
+
+/// These rows, and a few after them.
+pub fn in_view<T>(rows: &[T], seen: Option<Range<usize>>) -> &[T] {
+    let seen = seen.unwrap_or_default();
+    if seen.is_empty() {
+        return &[];
+    }
+    let end = (seen.end + PICTURES_AFTER).min(rows.len());
+    // There may be fewer rows than when it was drawn.
+    &rows[seen.start.min(end)..end]
+}
+
 /// Which people are listed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Filter {
@@ -33,10 +48,10 @@ pub struct Listing {
     marked: Option<HashSet<PersonKey>>,
     filter: Filter,
     query: String,
-    /// The last row in view in the full list. `None` until it has been shown.
-    seen: Option<usize>,
+    /// The rows in view in the full list. `None` until it has been shown.
+    seen: Option<Range<usize>>,
     /// The same, for the panel.
-    seen_beside: Option<usize>,
+    seen_beside: Option<Range<usize>>,
     pub scroll: Scroll<PersonKey>,
     pub scroll_beside: Scroll<PersonKey>,
     /// Who the search and filter find. Made when needed, and again after a name changes.
@@ -104,7 +119,7 @@ impl Listing {
     }
 
     fn back_to_top(&mut self) {
-        self.seen = self.seen.map(|_| 0);
+        self.seen = self.seen.take().map(|seen| 0..seen.len());
         self.scroll.to_top();
         self.changed();
     }
@@ -143,31 +158,48 @@ impl Listing {
         })
     }
 
-    pub fn seen(&mut self, row: usize) {
-        self.seen = Some(row);
+    /// The full list is being opened. Its first rows are about to be in view.
+    pub fn about_to_show(&mut self) {
+        self.seen.get_or_insert(0..1);
     }
 
-    pub fn seen_beside(&mut self, row: usize) {
-        self.seen_beside = Some(row);
+    /// These rows are in view.
+    pub fn seen(&mut self, rows: Range<usize>) {
+        self.seen = Some(rows);
+    }
+
+    pub fn seen_beside(&mut self, rows: Range<usize>) {
+        self.seen_beside = Some(rows);
+    }
+
+    /// Who is in view in the full list, or a few rows below.
+    pub fn in_view(&self, people: &People) -> &[PersonKey] {
+        in_view(self.rows(people), self.seen.clone())
+    }
+
+    /// The same, for the panel.
+    pub fn in_view_beside(&self) -> &[PersonKey] {
+        in_view(&self.everyone, self.seen_beside.clone())
     }
 
     /// Whose profiles the full list needs now. A search needs everyone's, because a name that has
     /// not been loaded cannot be found. So does a filter, because its rows are fewer.
     pub fn needed(&self) -> &[PersonKey] {
-        match self.seen {
+        match &self.seen {
             _ if self.is_searching() || self.filter() != Filter::Everyone => &self.everyone,
-            seen => &self.everyone[self.near(seen)],
+            seen => &self.everyone[self.near(seen.as_ref())],
         }
     }
 
     /// Whose profiles the panel needs now.
     pub fn needed_beside(&self) -> &[PersonKey] {
-        &self.everyone[self.near(self.seen_beside)]
+        &self.everyone[self.near(self.seen_beside.as_ref())]
     }
 
     /// The blocks of rows around the last one in view.
-    fn near(&self, seen: Option<usize>) -> Range<usize> {
+    fn near(&self, seen: Option<&Range<usize>>) -> Range<usize> {
         let Some(seen) = seen else { return 0..0 };
+        let seen = seen.end.saturating_sub(1);
         let end = (seen + NEAR).next_multiple_of(BLOCK);
         let end = end.min(self.everyone.len());
         let start = seen.saturating_sub(NEAR) / BLOCK * BLOCK;

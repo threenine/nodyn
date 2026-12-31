@@ -121,7 +121,7 @@ fn replies_have_their_own_tab_and_say_who_they_answer() {
         ],
     );
     assert_eq!(times(&feed), [10]);
-    feed.show(Tab::Replies);
+    feed.show(Tab::Replies, None);
     assert_eq!(times(&feed), [50, 40, 30, 20]);
     let answers: Vec<_> = feed.all.iter().map(|entry| feed.answers(entry)).collect();
     assert_eq!(
@@ -146,7 +146,7 @@ fn names_are_needed_only_near_the_view() {
     let mut feed = with(&people, &events);
     assert_eq!(feed.people_near().first(), Some(&people[0]));
     assert!(feed.people_near().len() <= NEAR);
-    feed.seen(200, None);
+    feed.seen(0..201, None);
     let near = feed.people_near();
     assert!(near.contains(&people[200]) && !near.contains(&people[0]) && near.len() <= 2 * NEAR);
 }
@@ -244,7 +244,7 @@ impl Relays {
     fn read_all(&mut self, feed: &mut Feed) -> Vec<u64> {
         while self.answer(feed) {
             let last = feed.rows().len().saturating_sub(1);
-            feed.seen(last, Some(&self.reader));
+            feed.seen(0..last + 1, Some(&self.reader));
         }
         times(feed)
     }
@@ -261,7 +261,7 @@ async fn people_are_asked_about_in_groups_two_at_a_time() {
 
     // Not until the user opens it.
     feed.refresh(Some(&relays.reader));
-    feed.seen(0, Some(&relays.reader));
+    feed.seen(0..1, Some(&relays.reader));
     assert!(in_progress(&feed) == 0 && !feed.checking.is_running());
     feed.open(Some(&relays.reader));
     assert_eq!(in_progress(&feed), 2);
@@ -300,7 +300,7 @@ async fn paging_skips_nothing_when_groups_and_relays_stop_at_different_dates() {
 
     // Nothing more is asked for until a refresh.
     let asked = relays.asked.len();
-    feed.seen(0, Some(&relays.reader));
+    feed.seen(0..1, Some(&relays.reader));
     assert!(!feed.is_looking() && relays.asked.len() == asked);
 }
 
@@ -316,7 +316,7 @@ async fn a_quiet_group_is_not_read_further_back_than_the_view() {
     while relays.answer(&mut feed) {
         // As far as the busy one goes, up to a point.
         let busy = times(&feed).iter().filter(|time| **time >= 10_000).count();
-        feed.seen(busy.min(200), Some(&relays.reader));
+        feed.seen(0..(busy.min(200)) + 1, Some(&relays.reader));
     }
     // Each group's newest, then only the busy one.
     assert!(relays.asked.len() > 3);
@@ -333,7 +333,7 @@ async fn a_refresh_goes_on_from_where_reading_had_got_to() {
     let mut feed = following(&[friend]);
     feed.open(Some(&relays.reader));
     while relays.answer(&mut feed) {
-        feed.seen(300, Some(&relays.reader));
+        feed.seen(0..301, Some(&relays.reader));
     }
     let Older::From(bottom) = feed.groups[0].older else {
         panic!("there is more")

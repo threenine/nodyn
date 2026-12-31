@@ -6,7 +6,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, watch};
 
 use super::recorder::Record;
-use crate::picture::{Address, Network};
+use crate::picture::{Address, Network, Picture};
 
 /// Downloads each picture that is wanted, until the recorder stops. A new address ends the
 /// download of the old one. After a failure, `retry` is the only thing that tries again.
@@ -27,7 +27,7 @@ pub(super) async fn download(
                     Ok(()) => continue,
                     Err(_) => return,
                 },
-                picture = network.picture(&address) => match picture {
+                picture = network.picture(&address, Picture::SIZE) => match picture {
                     Some(picture) => {
                         // Fails only once the app has stopped reading.
                         let _ = records.send(Record::Picture { address, picture });

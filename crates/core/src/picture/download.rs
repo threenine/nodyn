@@ -10,6 +10,7 @@ use hyper::client::conn::http1;
 use hyper::{Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpStream, lookup_host};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -38,6 +39,9 @@ pub(crate) struct Network {
     /// Whether a network address may be connected to.
     pub(crate) allows: fn(IpAddr) -> bool,
     pub(super) time: Duration,
+    /// Lets one picture be opened at a time, because a large one takes much memory. Clones share
+    /// it.
+    pub(crate) opening: Arc<Semaphore>,
     /// Where hosts are, instead of asking the system.
     #[cfg(test)]
     pub(crate) hosts: std::collections::HashMap<String, Vec<SocketAddr>>,
@@ -70,18 +74,24 @@ impl Network {
             tls: Arc::new(tls),
             allows: is_public,
             time: TIME,
+            opening: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             hosts: std::collections::HashMap::new(),
         }
     }
 
-    /// Downloads a picture and makes it ready to show. `None` if any of that fails: whatever the
+    /// Downloads a picture and makes it ready to show, this many pixels wide. `None` if any of that fails: whatever the
     /// reason, there is nothing the user can do about it here.
-    pub async fn picture(&self, address: &Address) -> Option<Picture> {
+    pub async fn picture(&self, address: &Address, side: u32) -> Option<Picture> {
         let file = self.download(address).await?;
-        tokio::task::spawn_blocking(move || Picture::make(&file))
-            .await
-            .ok()?
+        let turn = self.opening.clone().acquire_owned().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            // Kept until this ends, even if nobody waits for it any more.
+            let _turn = turn;
+            Picture::make(&file, side)
+        })
+        .await
+        .ok()?
     }
 
     pub(super) async fn download(&self, address: &Address) -> Option<Vec<u8>> {

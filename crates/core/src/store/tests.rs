@@ -491,3 +491,89 @@ async fn a_damaged_followers_file_is_replaced_and_the_events_are_kept() {
     let followers = Followers::open(database.folder()).await;
     assert_eq!(followers.known().people.len(), 1);
 }
+
+mod pictures {
+    use std::path::Path;
+
+    use super::super::pictures::{FILE_NAME, Pictures};
+    use crate::picture::{Address, Picture};
+
+    fn address(n: usize) -> Address {
+        Address::parse(&format!("https://a.example/{n}")).unwrap()
+    }
+
+    fn picture(shade: u8) -> Picture {
+        let side = Picture::SMALL;
+        Picture::from_pixels(side, vec![shade; side as usize * side as usize * 4]).unwrap()
+    }
+
+    async fn has(pictures: &mut Pictures, n: usize) -> bool {
+        pictures
+            .find(vec![address(n)])
+            .await
+            .contains_key(&address(n))
+    }
+
+    /// Notes that a picture was last shown this many days ago.
+    fn shown(folder: &Path, n: usize, days: i64) {
+        let file = rusqlite::Connection::open(folder.join(FILE_NAME)).unwrap();
+        let changed = file.execute(
+            "UPDATE pictures SET shown = shown - ?1 WHERE address = ?2",
+            rusqlite::params![days * 86400, address(n).as_str()],
+        );
+        assert_eq!(changed, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn those_not_shown_for_longest_make_room() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path();
+        let size = picture(1).to_png().unwrap().len() as u64;
+        let mut pictures = Pictures::open(Some(path)).await;
+        pictures.most = 3 * size + size / 2;
+        for n in 0..3 {
+            pictures.save(address(n), picture(1)).await;
+            shown(path, n, 9 - i64::try_from(n).unwrap());
+        }
+        // Showing the oldest makes it the newest. Saving one again takes no more room.
+        assert!(has(&mut pictures, 0).await);
+        pictures.save(address(2), picture(1)).await;
+        assert!(has(&mut pictures, 1).await);
+        shown(path, 1, 9);
+        pictures.save(address(3), picture(1)).await;
+        drop(pictures);
+
+        // The size is known after a restart too.
+        let mut pictures = Pictures::open(Some(path)).await;
+        pictures.most = 3 * size + size / 2;
+        for (n, kept) in [(0, true), (1, false), (2, true), (3, true)] {
+            assert_eq!(has(&mut pictures, n).await, kept, "{n}");
+        }
+        shown(path, 0, 9);
+        pictures.save(address(4), picture(1)).await;
+        assert!(!has(&mut pictures, 0).await && has(&mut pictures, 2).await);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_file_is_replaced_and_without_a_folder_they_are_kept_in_memory() {
+        let folder = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let file = folder.path().join(FILE_NAME);
+            std::fs::write(&file, "not a database at all").unwrap();
+            let mut pictures = Pictures::open(Some(folder.path())).await;
+            pictures.save(address(1), picture(7)).await;
+            let mut found = pictures.find(vec![address(1), address(2)]).await;
+            assert_eq!(found.len(), 1);
+            let saved = found.remove(&address(1)).unwrap();
+            assert!(saved.picture == picture(7) && !saved.is_old);
+            drop(pictures);
+            Pictures::remove(Some(folder.path())).await;
+            assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+        }
+        for nowhere in [None, Some(Path::new("/dev/null/nowhere"))] {
+            let mut pictures = Pictures::open(nowhere).await;
+            pictures.save(address(1), picture(7)).await;
+            assert!(has(&mut pictures, 1).await);
+        }
+    }
+}
