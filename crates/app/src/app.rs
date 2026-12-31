@@ -1751,15 +1751,15 @@ mod tests {
         let _ = app.update(Message::Reading(sign_in, deleted));
         // Something still gets the focus.
         assert_eq!(app.update(Message::ClosePanel).units(), 1);
-        assert!(app.reading.notes.rows(&app.reading.people).is_empty());
+        assert_eq!(app.reading.notes.rows(&app.reading.people), []);
     }
 
     #[tokio::test]
     async fn signing_out_forgets_the_notes() {
         let mut app = with_notes(vec![note(1, "Hello")]).await;
-        assert!(!app.reading.notes.rows(&app.reading.people).is_empty());
+        assert_ne!(app.reading.notes.rows(&app.reading.people), []);
         app.reading.reset(None);
-        assert!(app.reading.notes.rows(&app.reading.people).is_empty());
+        assert_eq!(app.reading.notes.rows(&app.reading.people), []);
     }
 
     #[test]
@@ -1894,7 +1894,7 @@ mod tests {
         assert_eq!(app.home.selected, None);
         let _ = app.update(Message::Show(View::Following));
         assert_eq!(app.home.selected, Some(person(3)));
-        assert!(app.reading.follows.listing.query().is_empty());
+        assert_eq!(app.reading.follows.listing.query(), "");
     }
 
     #[tokio::test]
@@ -1922,9 +1922,9 @@ mod tests {
         follow(&mut app, 1, &[person(1)]).await;
         assert_eq!(app.reading.follows.nobody(), None);
         app.reading.reset(None);
-        assert!(app.reading.follows.listing.everyone().is_empty());
+        assert_eq!(app.reading.follows.listing.everyone(), []);
         follow(&mut app, 2, &[person(1)]).await;
-        assert!(app.reading.follows.listing.everyone().is_empty());
+        assert_eq!(app.reading.follows.listing.everyone(), []);
     }
 
     #[tokio::test]
@@ -2017,10 +2017,10 @@ mod tests {
         assert_eq!(app.home.selected, Some(person(2)));
         let _ = app.update(Message::SearchPeople(View::Followers, "x".into()));
         let _ = app.update(Message::FilterPeople(View::Followers, Filter::Unmarked));
-        assert!(app.reading.follows.listing.query().is_empty());
+        assert_eq!(app.reading.follows.listing.query(), "");
         assert_eq!(app.reading.follows.listing.filter(), Filter::Everyone);
         let _ = app.update(Message::Show(View::Followers));
-        assert!(app.reading.followers.listing.query().is_empty());
+        assert_eq!(app.reading.followers.listing.query(), "");
         assert_eq!(app.reading.followers.listing.filter(), Filter::Everyone);
 
         // The first person stays selected until the user chooses someone.
@@ -2078,7 +2078,7 @@ mod tests {
         app.account = Account::SignedOut;
         let _ = app.update(Message::ShowQrCode);
         assert!(matches!(app.account, Account::SignedOut));
-        assert!(!relay_list(&app).is_empty());
+        assert_ne!(relay_list(&app), [] as [&str; 0]);
         // There is no earlier choice to go back to.
         let _ = app.update(Message::CancelRelays);
         assert!(app.relay_editor.is_some());
@@ -2460,8 +2460,8 @@ mod tests {
             self.clear().await
         }
 
-        async fn clear(&self) -> Result<(), SignInError> {
-            Err(SignInError::Keyring("it is locked".into()))
+        fn clear(&self) -> impl Future<Output = Result<(), SignInError>> {
+            std::future::ready(Err(SignInError::Keyring("it is locked".into())))
         }
     }
 
@@ -2550,7 +2550,7 @@ mod tests {
         let (_updates, mut app) = with_followers(2000).await;
         let shown = |app: &App| numbers(&app.reading.shown);
         // Nothing has been drawn yet.
-        assert!(shown(&app).is_empty());
+        assert_eq!(shown(&app), [] as [u32; 0]);
         let _ = app.update(Message::PeopleSeenBeside(View::Following, 0..2));
         assert_eq!(shown(&app), [1, 2, 3]);
         let _ = app.update(Message::PeopleSeenBeside(View::Followers, 20..25));
@@ -2560,7 +2560,7 @@ mod tests {
 
         // There is no right column in a narrow window, whatever was in it before.
         let _ = app.update(Message::Resized(Size::new(600.0, 700.0)));
-        assert!(shown(&app).is_empty());
+        assert_eq!(shown(&app), [] as [u32; 0]);
         let _ = app.update(Message::Resized(Size::new(1264.0, 700.0)));
         assert_eq!(shown(&app), beside);
 
@@ -2575,7 +2575,7 @@ mod tests {
         let _ = app.update(Message::OpenProfile(person(105), widget::Id::new("row")));
         assert_eq!(shown(&app), [105]);
         let _ = app.update(Message::OpenAccount);
-        assert!(shown(&app).is_empty());
+        assert_eq!(shown(&app), [] as [u32; 0]);
         let _ = app.update(Message::ClosePanel);
 
         // A search needs everyone's profile, but only the pictures of those it shows.
@@ -2583,11 +2583,11 @@ mod tests {
         let first: Vec<u32> = (4..14 + after).collect();
         assert_eq!(shown(&app), first);
         let _ = app.update(Message::SearchPeople(View::Followers, "nobody".into()));
-        assert!(shown(&app).is_empty());
+        assert_eq!(shown(&app), [] as [u32; 0]);
 
         // Another sign-in starts with nobody.
         app.show_home(user(), Link::Offline, None);
-        assert!(app.reading.shown.is_empty());
+        assert_eq!(app.reading.shown, []);
     }
 
     #[tokio::test]
@@ -2608,7 +2608,7 @@ mod tests {
         let _ = app.update(Message::OpenProfile(person(9), widget::Id::new("row")));
         assert_eq!(numbers(&app.reading.shown), [9, 1, 2]);
         let _ = app.update(Message::Show(View::Notes));
-        assert!(app.reading.shown.is_empty());
+        assert_eq!(app.reading.shown, []);
     }
 
     #[tokio::test]

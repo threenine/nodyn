@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(param(&uri, "url"), ["https://github.com/threenine/nodyn"]);
         assert_eq!(param(&uri, "perms"), ["get_public_key"]);
         // The older form of the URI.
-        assert!(param(&uri, "metadata").is_empty());
+        assert_eq!(param(&uri, "metadata"), [] as [String; 0]);
     }
 
     #[test]
@@ -624,7 +624,7 @@ mod tests {
         let request = new_request();
         let secret = param(&request.uri(), "secret");
         assert_eq!(secret.len(), 1);
-        assert!(!secret[0].is_empty());
+        assert_ne!(secret[0], "");
         assert_eq!(request.uri.secret(), Some(secret[0].as_str()));
         // Each request gets its own keypair and secret.
         let other = new_request();

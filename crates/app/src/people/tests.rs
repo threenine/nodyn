@@ -304,7 +304,7 @@ fn only_profiles_near_the_view_are_needed() {
         assert_eq!(listing.needed().first(), Some(&person(from)), "{seen}");
         assert_eq!(listing.needed().last(), Some(&person(to - 1)), "{seen}");
     }
-    assert!(listing.needed_beside().is_empty());
+    assert_eq!(listing.needed_beside(), []);
     listing.search("n".into());
     assert_eq!(listing.needed().len(), 2000);
     listing.search(" ".into());
@@ -312,7 +312,7 @@ fn only_profiles_near_the_view_are_needed() {
     // A shorter list may arrive before the view changes.
     listing.seen(1480..1501);
     listing.set(vec![person(1)]);
-    assert!(listing.needed().is_empty());
+    assert_eq!(listing.needed(), []);
 }
 
 #[tokio::test]

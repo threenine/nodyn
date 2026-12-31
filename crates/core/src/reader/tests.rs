@@ -453,7 +453,7 @@ async fn the_saved_feed_contacts_no_relay() {
     let id = reader.request_saved_feed().unwrap();
     let answer = finish(&mut updates, id).await;
     assert_eq!(answer.saved, Some(vec![Event::from_nostr(theirs)]));
-    assert!(answer.relays.is_empty());
+    assert_eq!(answer.relays, []);
     assert_eq!(relay.filters().len(), asked);
 }
 
@@ -473,7 +473,7 @@ async fn no_list_is_not_the_same_as_no_answer() {
     assert_eq!(relays(&mut updates).await, Err(Unavailable::NoRelayList));
     let late = reader.request(notes(About::FromUser)).unwrap();
     for id in [early, late] {
-        assert!(finish(&mut updates, id).await.relays.is_empty());
+        assert_eq!(finish(&mut updates, id).await.relays, []);
     }
 
     let all = [&silent.url, &refusing.url, &hanging.url, offline.as_str()];
@@ -578,7 +578,7 @@ async fn a_request_no_relay_can_answer_finishes() {
     let id = reader.request(notes(About::FromUser)).unwrap();
     let answer = finish(&mut updates, id).await;
     assert!(answer.relays.is_empty() && answer.events.is_empty());
-    assert!(relay.filters().is_empty());
+    assert_eq!(relay.filters(), []);
 }
 
 #[tokio::test]
@@ -782,7 +782,7 @@ async fn what_was_read_is_there_after_a_restart_without_a_network() {
     let id = reader.request(own(&[0, 1, 3])).unwrap();
     let answer = finish(&mut updates, id).await;
     assert_eq!(answer.saved, Some(expected.to_vec()));
-    assert!(answer.events.is_empty());
+    assert_eq!(answer.events, []);
     assert_eq!(answer.relays, [(relay_url, Err(RelayFailure::Unreachable))]);
 }
 
@@ -905,7 +905,7 @@ async fn a_newer_list_without_relays_stops_reading_but_not_the_store() {
     let id = reader.request(notes(About::FromUser)).unwrap();
     let answer = finish(&mut updates, id).await;
     assert_eq!(answer.saved, Some(vec![Event::from_nostr(saved)]));
-    assert!(answer.relays.is_empty());
+    assert_eq!(answer.relays, []);
 }
 
 #[tokio::test]
@@ -928,7 +928,7 @@ async fn a_deleted_note_is_taken_away_and_stays_away() {
     let id = reader.request(notes(About::FromUser)).unwrap();
     let answer = finish(&mut updates, id).await;
     assert_eq!(answer.saved, Some(vec![]));
-    assert!(answer.events.is_empty());
+    assert_eq!(answer.events, []);
 }
 
 #[tokio::test]
