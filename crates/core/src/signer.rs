@@ -7,7 +7,11 @@
 //!   connects to it ([`NostrConnectRequest`]).
 //!
 //! Both end with a [`SignedIn`]: a live [`RemoteSigner`] and a [`Session`] to save.
-//! [`restore`] reconnects from a saved session on the next start.
+//! [`restore`] reconnects from a saved session on the next start. After either,
+//! [`RemoteSigner::follow_relays`] moves to the relays the signer wants to be reached on.
+//!
+//! Some signers are on a phone that one of their relays can wake, which notifies the user. So
+//! each request says whether the user asked for it ([`Reach`]).
 //!
 //! Anything that looks like a private key is refused before it is parsed, so it never
 //! becomes a key in memory.
@@ -18,26 +22,80 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
-use nostr::nips::nip46::NostrConnectRequest as SignerRequest;
-use nostr::nips::nip46::{NostrConnectEventBuilder, NostrConnectMessage};
-use nostr::prelude::{Event, Filter, FinalizeEvent, Keys, Kind, PublicKey, RelayUrl, Url, nip44};
+use nostr::prelude::{Host, Keys, PublicKey, RelayUrl, Url};
 use nostr_connect::prelude::{
     AsyncGetPublicKey, AuthUrlHandler, ErrorKind, NostrConnect, NostrConnectUri,
 };
-use nostr_sdk::client::Client;
-use nostr_sdk::relay::{Relay, RelayNotification, RelayOptions, RelayStatus};
-use tokio::task::JoinSet;
+use nostr_sdk::relay::RelayStatus;
 use tokio::time::timeout;
 
 use crate::session::Session;
 use crate::sign_in_relays::SignInRelays;
 
+use request::ask;
+
+mod request;
+#[cfg(test)]
+mod tests;
+
 /// How long to wait for the signer. Long enough to approve on a phone.
 pub const SIGNER_TIMEOUT: Duration = Duration::from_mins(2);
 
-/// How long a signer has to answer [`RemoteSigner::check`]. Nobody has to approve anything.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Relays that notify the user's phone of a request that its signer does not answer. NIP-46 has no
+/// way to ask a relay. These are not defaults: one is used only if the signer names it.
+///
+/// Diogel's does it for Symudol, which always names another relay too.
+const WAKE_A_PHONE: [&str; 1] = ["relay.diogel.io"];
+
+/// What the tests change, because their relays are on this computer.
+#[derive(Debug, Clone, Copy)]
+struct Rules {
+    /// How long a signer has to answer a request that nobody has to approve.
+    answer: Duration,
+    /// How long it has to say which relays to use. Many signers ignore the question.
+    name_relays: Duration,
+    /// How long it has to answer on relays it has named.
+    change_relays: Duration,
+    /// The address of a relay the signer named, if Nodyn may use it.
+    usable: fn(&str) -> Option<RelayUrl>,
+    /// Whether the relay notifies the user's phone.
+    wakes_a_phone: fn(&RelayUrl) -> bool,
+}
+
+const RULES: Rules = Rules {
+    answer: Duration::from_secs(15),
+    name_relays: Duration::from_secs(10),
+    change_relays: Duration::from_secs(15),
+    usable: request::usable,
+    wakes_a_phone,
+};
+
+fn wakes_a_phone(relay: &RelayUrl) -> bool {
+    matches!(relay.host(), Some(Host::Domain(host)) if WAKE_A_PHONE.contains(&host))
+}
+
+/// Which of the signer's relays to use for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Leave out those that notify the user's phone. For what Nodyn does by itself. A signer
+    /// that is open listens on the others too.
+    Quietly,
+    /// Use them all. Only for what the user asked for.
+    Everywhere,
+}
+
+impl Reach {
+    /// All of them if each one notifies the phone: see [`RemoteSigner::can_check_quietly`].
+    fn of(self, relays: &[RelayUrl], rules: Rules) -> Vec<RelayUrl> {
+        let quiet = relays.iter().filter(|relay| !(rules.wakes_a_phone)(relay));
+        let quiet: Vec<_> = quiet.cloned().collect();
+        if self == Self::Everywhere || quiet.is_empty() {
+            relays.to_vec()
+        } else {
+            quiet
+        }
+    }
+}
 
 /// NIP-46 permissions requested in a `nostrconnect://` URI. Nodyn only reads for now, so
 /// it asks for nothing beyond the public key. Add `sign_event:<kind>` here with the first
@@ -150,6 +208,16 @@ pub enum Check {
     },
 }
 
+/// What [`RemoteSigner::follow_relays`] did.
+#[derive(Debug, Clone)]
+pub enum Followed {
+    /// The signer wants other relays, and answers on them. Save the session, use this signer and
+    /// shut down the earlier one.
+    Moved(Box<SignedIn>),
+    /// Carry on with the same signer. This is whether it answered.
+    Stayed(Check),
+}
+
 /// A connected remote signer.
 #[derive(Clone)]
 pub struct RemoteSigner {
@@ -157,6 +225,11 @@ pub struct RemoteSigner {
     // messages.
     inner: Arc<NostrConnect>,
     public_key: PublicKey,
+    /// The signer's own key, which is not always the user's.
+    signer: PublicKey,
+    relays: Vec<RelayUrl>,
+    session: Arc<Session>,
+    rules: Rules,
 }
 
 impl RemoteSigner {
@@ -167,16 +240,26 @@ impl RemoteSigner {
         crate::profile::PersonKey::from_nostr(self.public_key)
     }
 
+    /// Whether [`check`](Self::check) can be quiet. If not, every relay notifies the user's phone,
+    /// so do not check unless they ask.
+    #[must_use]
+    pub fn can_check_quietly(&self) -> bool {
+        !self.relays.iter().all(self.rules.wakes_a_phone)
+    }
+
     /// Asks the signer for a sign of life (NIP-46 `ping`), on its own relays.
     ///
     /// [`NostrConnect`] cannot tell: it remembers the public key instead of asking again, and
     /// its relays stay connected when the signer goes away.
-    pub async fn check(&self) -> Check {
-        self.check_within(CHECK_TIMEOUT).await
-    }
-
-    async fn check_within(&self, limit: Duration) -> Check {
-        if timeout(limit, self.ping()).await == Ok(true) {
+    pub async fn check(&self, reach: Reach) -> Check {
+        let wakes = self.relays.iter().any(self.rules.wakes_a_phone);
+        let limit = if reach == Reach::Everywhere && wakes {
+            // The user has to see the notification and open their signer.
+            SIGNER_TIMEOUT
+        } else {
+            self.rules.answer
+        };
+        if self.ask("ping", reach, limit).await.is_some() {
             return Check::Answered;
         }
         let relays = self.inner.status().await;
@@ -185,43 +268,56 @@ impl RemoteSigner {
         }
     }
 
-    /// Sends one `ping` to every relay the signer uses, on connections of its own that close
-    /// when this ends or is dropped. True once the signer replies, false if no relay is left to
-    /// hear from.
-    async fn ping(&self) -> bool {
-        let Ok(NostrConnectUri::Bunker {
-            remote_signer_public_key: signer,
-            relays,
-            ..
-        }) = self.inner.bunker_uri().await
-        else {
-            return false;
-        };
-        let keys = self.inner.local_keys();
-        let message = NostrConnectMessage::request(&SignerRequest::Ping);
-        let id = message.id().to_owned();
-        let Ok(ping) = NostrConnectEventBuilder::new(signer, message).finalize(keys) else {
-            return false;
-        };
+    async fn ask(&self, method: &str, reach: Reach, limit: Duration) -> Option<request::Reply> {
+        let relays = reach.of(&self.relays, self.rules);
+        let answer = ask(self.inner.local_keys(), self.signer, &relays, method);
+        timeout(limit, answer).await.ok().flatten()
+    }
 
-        let client = Client::default();
-        // One task each, so a relay that is down does not hold up the others. The same event
-        // goes to all of them, so the signer sees one request.
-        let mut waiting = JoinSet::new();
-        for url in relays {
-            if let Some(relay) = connection(&client, &url).await {
-                let (keys, ping, id) = (keys.clone(), ping.clone(), id.clone());
-                waiting.spawn(async move {
-                    ping_on(&relay, &ping, |event| is_reply(event, &keys, signer, &id)).await
-                });
-            }
+    /// Asks the signer which relays to use (NIP-46 `switch_relays`), and moves to them if it
+    /// answers there as the same user. Call this after connecting, in place of a first
+    /// [`check`](Self::check).
+    pub async fn follow_relays(&self) -> Followed {
+        let limit = self.rules.name_relays;
+        let Some(reply) = self.ask("switch_relays", Reach::Quietly, limit).await else {
+            // It may ignore only this request.
+            return Followed::Stayed(self.check(Reach::Quietly).await);
+        };
+        let relays = reply.relays(self.rules.usable);
+        let is_same =
+            relays.len() == self.relays.len() && relays.iter().all(|r| self.relays.contains(r));
+        if relays.is_empty() || is_same {
+            return Followed::Stayed(Check::Answered);
         }
-        while let Some(answered) = waiting.join_next().await {
-            if matches!(answered, Ok(Some(()))) {
-                return true;
-            }
+        match self.connect_on(relays).await {
+            Some(signed_in) => Followed::Moved(Box::new(signed_in)),
+            None => Followed::Stayed(Check::Answered),
         }
-        false
+    }
+
+    /// Connects to the same signer on other relays. `None` if it does not answer there, or not as
+    /// the same user.
+    async fn connect_on(&self, relays: Vec<RelayUrl>) -> Option<SignedIn> {
+        let uri = NostrConnectUri::Bunker {
+            remote_signer_public_key: self.signer,
+            relays,
+            secret: None,
+        };
+        // The user asked for nothing, so open no page.
+        let no_page: AuthUrlCallback = Arc::new(|_| {});
+        let keys = self.inner.local_keys().clone();
+        let limit = self.rules.change_relays;
+        let mut moved = connect_within(uri, keys, no_page, limit, self.rules)
+            .await
+            .ok()?;
+        if moved.signer.public_key != self.public_key {
+            moved.signer.shutdown().await;
+            return None;
+        }
+        // Still where the user's relay list is looked for.
+        moved.session.sign_in_relays = self.session.sign_in_relays();
+        moved.signer.session = Arc::new(moved.session.clone());
+        Some(moved)
     }
 
     /// Closes the connection to the signer's relays.
@@ -229,46 +325,6 @@ impl RemoteSigner {
         // Clones share one relay pool, so shutting down a clone closes it.
         NostrConnect::clone(&self.inner).shutdown().await;
     }
-}
-
-/// A connection used once, so it is not opened again if it drops.
-async fn connection(client: &Client, url: &RelayUrl) -> Option<Relay> {
-    let options = RelayOptions::new().reconnect(false);
-    client.add_relay(url).opts(options).await.ok()?;
-    client.relay(url).await.ok()?
-}
-
-/// Sends `ping` to one relay and waits for a reply. `None` if the relay fails first.
-async fn ping_on(relay: &Relay, ping: &Event, is_reply: impl Fn(&Event) -> bool) -> Option<()> {
-    let mut notifications = relay.notifications();
-    relay.try_connect().await.ok()?;
-    // Before asking, so the reply is not missed.
-    let replies = Filter::new()
-        .pubkey(ping.pubkey)
-        .kind(Kind::NostrConnect)
-        .limit(0);
-    relay.subscribe(replies).await.ok()?;
-    relay.send_event(ping).await.ok()?;
-    while let Some(notification) = notifications.next().await {
-        match notification {
-            RelayNotification::Event { event, .. } if is_reply(&event) => return Some(()),
-            RelayNotification::RelayStatus {
-                status: RelayStatus::Disconnected | RelayStatus::Terminated,
-            } => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Whether `event` is the signer's reply to the request with this ID. Anyone can send events to
-/// Nodyn's key, so the sender counts.
-fn is_reply(event: &Event, keys: &Keys, signer: PublicKey, id: &str) -> bool {
-    event.pubkey == signer
-        && nip44::decrypt(keys.secret_key(), &signer, &event.content)
-            .ok()
-            .and_then(|text| NostrConnectMessage::from_json(text).ok())
-            .is_some_and(|message| message.is_response() && message.id() == id)
 }
 
 impl fmt::Debug for RemoteSigner {
@@ -297,7 +353,7 @@ pub async fn connect_bunker(
     uri: NostrConnectUri,
     on_auth_url: AuthUrlCallback,
 ) -> Result<SignedIn, SignInError> {
-    connect(uri, Keys::generate(), on_auth_url).await
+    connect(uri, Keys::generate(), on_auth_url, RULES).await
 }
 
 /// A `nostrconnect://` request waiting for a signer to scan it.
@@ -351,7 +407,7 @@ impl NostrConnectRequest {
     ///
     /// See [`SignInError`].
     pub async fn connect(self, on_auth_url: AuthUrlCallback) -> Result<SignedIn, SignInError> {
-        connect(self.uri, self.keys, on_auth_url).await
+        connect(self.uri, self.keys, on_auth_url, RULES).await
     }
 }
 
@@ -364,47 +420,106 @@ impl fmt::Debug for NostrConnectRequest {
 
 /// Reconnects from a saved session and checks the signer still reports the same user.
 ///
+/// With [`Reach::Quietly`], a signer on a phone that one of its relays can wake is first looked for
+/// on the others. If it is asleep this fails with [`SignInError::Timeout`], and the phone is left
+/// alone.
+///
 /// # Errors
 ///
 /// See [`SignInError`]. A [`SignInError::Timeout`] or [`SignInError::Signer`] usually
 /// means the signer is offline: keep the session and show the app read-only.
 pub async fn restore(
     session: &Session,
+    reach: Reach,
     on_auth_url: AuthUrlCallback,
+) -> Result<RemoteSigner, SignInError> {
+    restore_with(session, reach, on_auth_url, RULES).await
+}
+
+async fn restore_with(
+    session: &Session,
+    reach: Reach,
+    on_auth_url: AuthUrlCallback,
+    rules: Rules,
 ) -> Result<RemoteSigner, SignInError> {
     let uri = NostrConnectUri::parse(&session.bunker_uri)
         .map_err(|e| SignInError::CorruptSession(e.to_string()))?;
     let keys = Keys::parse(&session.client_secret_key)
         .map_err(|e| SignInError::CorruptSession(e.to_string()))?;
-    let signed_in = connect(uri, keys, on_auth_url).await?;
-    if signed_in.session.user_public_key != session.user_public_key {
-        signed_in.signer.shutdown().await;
+    if let Some(signer) = uri.remote_signer_public_key() {
+        let quiet = reach.of(uri.relays(), rules);
+        if quiet.len() < uri.relays().len() {
+            timeout(rules.answer, ask(&keys, *signer, &quiet, "ping"))
+                .await
+                .ok()
+                .flatten()
+                .ok_or(SignInError::Timeout)?;
+        }
+    }
+    let mut signer = connect(uri, keys, on_auth_url, rules).await?.signer;
+    if signer.session.user_public_key != session.user_public_key {
+        signer.shutdown().await;
         return Err(SignInError::AccountChanged);
     }
-    Ok(signed_in.signer)
+    // It may say where to look for the user's relay list, which the link does not.
+    signer.session = Arc::new(session.clone());
+    Ok(signer)
 }
 
 async fn connect(
     uri: NostrConnectUri,
     keys: Keys,
     on_auth_url: AuthUrlCallback,
+    rules: Rules,
 ) -> Result<SignedIn, SignInError> {
+    // `NostrConnect` has a time limit for each request.
+    connect_within(uri, keys, on_auth_url, Duration::MAX, rules).await
+}
+
+/// Closes the connection if this fails or takes longer than `limit`.
+async fn connect_within(
+    uri: NostrConnectUri,
+    keys: Keys,
+    on_auth_url: AuthUrlCallback,
+    limit: Duration,
+    rules: Rules,
+) -> Result<SignedIn, SignInError> {
+    let relays = uri.relays().to_vec();
     let mut inner = NostrConnect::new(uri, keys.clone(), SIGNER_TIMEOUT, None)?;
     inner.auth_url_handler(AuthUrl(on_auth_url));
 
-    // The first request runs the NIP-46 handshake.
-    let public_key = inner.get_public_key_async().await?;
-    let bunker_uri = inner.bunker_uri().await?;
+    let handshake = async {
+        // The first request runs the NIP-46 handshake.
+        let public_key = inner.get_public_key_async().await?;
+        Ok::<_, SignInError>((public_key, inner.bunker_uri().await?))
+    };
+    let result = timeout(limit, handshake).await;
+    let (public_key, bunker_uri) = match result.unwrap_or(Err(SignInError::Timeout)) {
+        Ok(answers) => answers,
+        Err(error) => {
+            inner.shutdown().await;
+            return Err(error);
+        }
+    };
+    let Some(signer) = bunker_uri.remote_signer_public_key().copied() else {
+        // Not reachable: `NostrConnect::bunker_uri` always has one.
+        return Err(SignInError::NotABunkerUri);
+    };
 
     let session = Session {
         client_secret_key: keys.secret_key().to_secret_hex(),
         bunker_uri: bunker_uri.to_string(),
         user_public_key: public_key.to_hex(),
+        sign_in_relays: Some(relays.iter().map(ToString::to_string).collect()),
     };
     Ok(SignedIn {
         signer: RemoteSigner {
             inner: Arc::new(inner),
             public_key,
+            signer,
+            relays,
+            session: Arc::new(session.clone()),
+            rules,
         },
         session,
     })
@@ -434,252 +549,5 @@ impl AuthUrlHandler for AuthUrl {
             (self.0)(auth_url.to_string());
             Ok(())
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nostr::nips::nip46::{NostrConnectResponse, ResponseResult};
-    use nostr_connect::prelude::{
-        NostrConnectKeys, NostrConnectRemoteSigner, NostrConnectSignerActions,
-    };
-    use nostr_sdk::local_relay::LocalRelay;
-    use tokio::task::JoinHandle;
-
-    use super::*;
-
-    /// Approves everything except, if `refuses`, a `ping`.
-    struct Approve {
-        refuses: bool,
-    }
-
-    impl NostrConnectSignerActions for Approve {
-        fn approve(&self, _: &PublicKey, request: &SignerRequest) -> bool {
-            !(self.refuses && matches!(request, SignerRequest::Ping))
-        }
-    }
-
-    const SOON: Duration = Duration::from_secs(2);
-
-    /// A signer that is running on `relays`, and Nodyn's connection to it.
-    async fn connected(relays: Vec<RelayUrl>, refuses: bool) -> (JoinHandle<()>, RemoteSigner) {
-        let keys = NostrConnectKeys::new(Keys::generate(), Keys::generate());
-        let signer = NostrConnectRemoteSigner::new(keys, relays, None, None).unwrap();
-        let uri = signer.bunker_uri();
-        let running = tokio::spawn(async move {
-            let _ = signer.serve(Approve { refuses }).await;
-        });
-        // It has no way to say that it is listening.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let signed_in = connect_bunker(uri, Arc::new(|_| {})).await.unwrap();
-        (running, signed_in.signer)
-    }
-
-    async fn relay() -> (LocalRelay, RelayUrl) {
-        let relay = LocalRelay::new();
-        relay.run().await.unwrap();
-        let url = relay.url().await;
-        (relay, url)
-    }
-
-    #[tokio::test]
-    async fn a_check_tells_whether_the_signer_answers() {
-        for refuses in [false, true] {
-            let (relay, url) = relay().await;
-            let (running, signer) = connected(vec![url], refuses).await;
-            assert_eq!(signer.check_within(SOON).await, Check::Answered);
-            // Again, on a new connection.
-            assert_eq!(signer.check_within(SOON).await, Check::Answered);
-
-            running.abort();
-            let _ = running.await;
-            let silent = |relay_connected| Check::Silent { relay_connected };
-            assert_eq!(signer.check_within(SOON).await, silent(true));
-
-            relay.shutdown();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(signer.check_within(SOON).await, silent(false));
-        }
-    }
-
-    #[tokio::test]
-    async fn one_relay_that_is_down_does_not_matter() {
-        let (_relay, url) = relay().await;
-        let down = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
-        let (_running, signer) = connected(vec![down, url], false).await;
-        // The full time: this signer first waits a few seconds for the relay that is down.
-        assert_eq!(signer.check().await, Check::Answered);
-    }
-
-    #[test]
-    fn only_the_signers_reply_to_this_request_counts() {
-        let (nodyn, signer, other) = (Keys::generate(), Keys::generate(), Keys::generate());
-        let reply = |from: &Keys, id: &str| {
-            let pong = NostrConnectResponse::with_result(ResponseResult::Pong);
-            let message = NostrConnectMessage::response(id, pong);
-            NostrConnectEventBuilder::new(nodyn.public_key(), message)
-                .finalize(from)
-                .unwrap()
-        };
-        let counts = |event: &Event| is_reply(event, &nodyn, signer.public_key(), "1");
-        assert!(counts(&reply(&signer, "1")));
-        assert!(!counts(&reply(&signer, "2")));
-        assert!(!counts(&reply(&other, "1")));
-    }
-
-    fn new_request() -> NostrConnectRequest {
-        let mut relays = SignInRelays::default();
-        relays.add("wss://relay.one.example").unwrap();
-        relays.add("wss://relay.two.example").unwrap();
-        NostrConnectRequest::new(&relays)
-    }
-
-    const BUNKER: &str = "bunker://79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3?relay=wss://relay.nsec.app&secret=abc";
-
-    #[test]
-    fn refuses_private_keys_in_every_form() {
-        for input in [
-            "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5",
-            "  NSEC1VL029MGPSPEDVA04G90VLTKH6FVH240ZQTV9K0T9AF8935KE9LAQSNLFE5  ",
-            "nostr:nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5",
-            "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p",
-            "6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e",
-        ] {
-            assert_eq!(
-                parse_bunker_uri(input),
-                Err(SignInError::PrivateKeyRejected),
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
-    fn accepts_bunker_uri() {
-        let uri = parse_bunker_uri(&format!("  {BUNKER}\n")).unwrap();
-        assert!(uri.is_bunker());
-    }
-
-    #[test]
-    fn refuses_other_input() {
-        for input in [
-            "",
-            "hello",
-            "https://example.com",
-            "npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m",
-        ] {
-            assert_eq!(
-                parse_bunker_uri(input),
-                Err(SignInError::NotABunkerUri),
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
-    fn refuses_client_uri_where_bunker_expected() {
-        let request = new_request();
-        assert_eq!(
-            parse_bunker_uri(&request.uri()),
-            Err(SignInError::NotABunkerUri)
-        );
-    }
-
-    /// The decoded query parameters of a `nostrconnect://` URI.
-    fn params(uri: &str) -> Vec<(String, String)> {
-        Url::parse(uri)
-            .unwrap()
-            .query_pairs()
-            .into_owned()
-            .collect()
-    }
-
-    fn param(uri: &str, name: &str) -> Vec<String> {
-        params(uri)
-            .into_iter()
-            .filter_map(|(key, value)| (key == name).then_some(value))
-            .collect()
-    }
-
-    #[test]
-    fn nostr_connect_uri_has_the_nip46_parameters() {
-        let request = new_request();
-        let uri = request.uri();
-        assert!(
-            uri.starts_with(&format!("nostrconnect://{}?", request.keys.public_key())),
-            "{uri}"
-        );
-        assert_eq!(
-            param(&uri, "relay"),
-            ["wss://relay.one.example", "wss://relay.two.example"]
-        );
-        assert_eq!(param(&uri, "name"), ["Nodyn"]);
-        assert_eq!(param(&uri, "url"), ["https://github.com/threenine/nodyn"]);
-        assert_eq!(param(&uri, "perms"), ["get_public_key"]);
-        // The older form of the URI.
-        assert_eq!(param(&uri, "metadata"), [] as [String; 0]);
-    }
-
-    #[test]
-    fn nostr_connect_uri_carries_the_secret_the_connection_checks() {
-        let request = new_request();
-        let secret = param(&request.uri(), "secret");
-        assert_eq!(secret.len(), 1);
-        assert_ne!(secret[0], "");
-        assert_eq!(request.uri.secret(), Some(secret[0].as_str()));
-        // Each request gets its own keypair and secret.
-        let other = new_request();
-        assert_ne!(request.keys.public_key(), other.keys.public_key());
-        assert_ne!(secret, param(&other.uri(), "secret"));
-    }
-
-    #[test]
-    fn nostr_connect_uri_escapes_its_values() {
-        let uri = new_request().uri();
-        assert!(
-            uri.contains("relay=wss%3A%2F%2Frelay.one.example&"),
-            "{uri}"
-        );
-        assert!(!uri.contains(['{', '"', ' ']), "{uri}");
-    }
-
-    #[test]
-    fn debug_hides_connect_secret() {
-        let request = new_request();
-        let secret = request.uri.secret().unwrap();
-        assert!(!format!("{request:?}").contains(secret));
-    }
-
-    #[test]
-    fn only_permanent_failures_end_the_session() {
-        assert!(SignInError::AccountChanged.ends_session());
-        assert!(SignInError::NoSession.ends_session());
-        assert!(SignInError::CorruptSession("x".into()).ends_session());
-        assert!(!SignInError::Timeout.ends_session());
-        // The user decides whether to try a refused session again.
-        assert!(!SignInError::Rejected("revoked".into()).ends_session());
-        assert!(!SignInError::Signer("offline".into()).ends_session());
-        assert!(!SignInError::Keyring("locked".into()).ends_session());
-    }
-
-    #[tokio::test]
-    async fn auth_url_only_opens_https() {
-        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = opened.clone();
-        let handler = AuthUrl(Arc::new(move |url| sink.lock().unwrap().push(url)));
-
-        handler
-            .on_auth_url(Url::parse("https://signer.example/approve").unwrap())
-            .await
-            .unwrap();
-        assert!(
-            handler
-                .on_auth_url(Url::parse("file:///etc/passwd").unwrap())
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            *opened.lock().unwrap(),
-            vec!["https://signer.example/approve".to_string()]
-        );
     }
 }

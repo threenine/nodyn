@@ -18,10 +18,19 @@ architecture or branch work.
 - `nodyn-core`'s `signer` feature (NIP-46 via `nostr-connect`, keyring via `oo7`) is enabled
   only by the app. The applet must not enable it: it reads the signed-in `npub` from the shared
   account state (`nodyn_core::account`) and never talks to a signer.
-- `RemoteSigner::check` asks the signer for a sign of life (NIP-46 `ping`). The app does this once
-  after connecting, and then only while the Account panel is open, so a phone is not woken for
-  nothing. Some signers may ignore it: count silence as unreachable only if the signer has
-  answered a check before, or none of its relays is connected.
+- After connecting, the app asks the signer which relays to use (`RemoteSigner::follow_relays`, NIP-46
+  `switch_relays`). It moves only if the signer answers there as the same user, and then saves the
+  session through `session::Saving`, so that a sign-out cannot be undone by a late save. The signer's
+  answer is untrusted: `signer/request.rs` keeps the first 8 usable `wss://` addresses.
+- `RemoteSigner::check` asks the signer for a sign of life (NIP-46 `ping`). The app does this only
+  while the Account panel is open, or after connecting if the signer ignores the question above. Some
+  signers may ignore `ping` too: count silence as unreachable only if the signer has answered a check
+  before, or none of its relays is connected.
+- Never notify the user's phone for something they did not ask for. Diogel's relay does that for
+  Symudol (`WAKE_A_PHONE` in `signer.rs`), so whatever Nodyn asks by itself uses `Reach::Quietly`,
+  which leaves that relay out. Only signing in and Try again use `Reach::Everywhere`. Connecting
+  uses every relay, so at launch `signer::restore` first looks for the signer quietly. That relay is
+  not a default: it is used only if the signer names it.
 - `nodyn-core`'s `reader` feature (reading from relays via `nostr-sdk`, and saving events
   via `nostr-sqlite`) is also enabled only by
   the app. The applet must link no Nostr crate: `cargo tree -p nodyn-applet -e normal` should
@@ -30,7 +39,8 @@ architecture or branch work.
   again. Never show a relay's own words, such as why it refused: they are untrusted.
 - Read only from the relays in the user's own relay list (NIP-65, kind 10002). There are no
   default relays. The relays used for sign-in are asked for that list and nothing else, unless
-  they are in it. The user chooses the relays for QR code sign-in
+  they are in it. That stays so after the signer moves: `Session` keeps the two apart, and the relays
+  it moved to are not asked for the list. The user chooses the relays for QR code sign-in
   (`nodyn_core::sign_in_relays`); the suggested ones are only a starting point and are never
   used until the user accepts them. A pasted `bunker://` link brings its own. Leave the SDK's gossip option off, because it connects to other relays.
 - Other people's events (`About::FromPeople`) also come only from the relays in the user's
