@@ -148,7 +148,7 @@ fn config() -> Result<Config, cosmic_config::Error> {
     Config::new(crate::APP_ID, Saved::VERSION)
 }
 
-fn parse(input: &str) -> Result<RelayUrl, RelayError> {
+pub(crate) fn parse(input: &str) -> Result<RelayUrl, RelayError> {
     let input = input.trim();
     let address = input.split_once("://").map_or(input, |(_, rest)| rest);
     if looks_like_private_key(address.trim_end_matches('/')) {

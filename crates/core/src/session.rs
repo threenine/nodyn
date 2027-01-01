@@ -12,6 +12,10 @@ use tokio::sync::Mutex;
 
 use crate::signer::SignInError;
 
+pub use saving::Saving;
+
+mod saving;
+
 /// Keyring attributes that identify Nodyn's session item.
 const ATTRIBUTES: [(&str, &str); 2] = [("application", crate::APP_ID), ("kind", "nip46-session")];
 
@@ -27,6 +31,11 @@ pub struct Session {
     pub(crate) bunker_uri: String,
     /// The user's public key, hex.
     pub(crate) user_public_key: String,
+    /// The relays the user signed in with, where their relay list is looked for. The signer may
+    /// have moved to others since. `None` if saved by a version that did not move: then they are
+    /// those in `bunker_uri`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sign_in_relays: Option<Vec<String>>,
 }
 
 impl Session {
@@ -45,17 +54,22 @@ impl Session {
     }
 
     /// What the relay reader needs from this session: the user's public key and the
-    /// sign-in relays. The client key and the bunker URI stay here.
+    /// sign-in relays, never those the signer moved to. The client key and the bunker URI stay
+    /// here.
     ///
     /// `None` if the saved session is unreadable.
     #[cfg(feature = "reader")]
     #[must_use]
     pub fn reader_settings(&self) -> Option<crate::reader::ReaderSettings> {
+        let relays = self.sign_in_relays()?;
+        crate::reader::ReaderSettings::new(&self.user_public_key, relays.iter().map(String::as_str))
+    }
+
+    /// `None` if the bunker URI is unreadable.
+    pub(crate) fn sign_in_relays(&self) -> Option<Vec<String>> {
         let uri = nostr::nips::nip46::NostrConnectUri::parse(&self.bunker_uri).ok()?;
-        crate::reader::ReaderSettings::new(
-            &self.user_public_key,
-            uri.relays().iter().map(nostr::prelude::RelayUrl::as_str),
-        )
+        let in_uri = || uri.relays().iter().map(ToString::to_string).collect();
+        Some(self.sign_in_relays.clone().unwrap_or_else(in_uri))
     }
 }
 
@@ -66,6 +80,7 @@ impl fmt::Debug for Session {
             .field("client_secret_key", &"<redacted>")
             .field("bunker_uri", &"<redacted>")
             .field("user_public_key", &self.user_public_key)
+            .field("sign_in_relays", &self.sign_in_relays)
             .finish()
     }
 }
@@ -177,6 +192,7 @@ mod tests {
             bunker_uri: "bunker://79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3?relay=wss%3A%2F%2Frelay.example".into(),
             user_public_key: "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"
                 .into(),
+            sign_in_relays: None,
         }
     }
 
@@ -214,6 +230,25 @@ mod tests {
         assert!(!printed.contains("6b911fd3"), "{printed}");
         assert!(!printed.contains("bunker"), "{printed}");
         assert!(!printed.contains("79dff8f8"), "{printed}");
+    }
+
+    #[test]
+    fn a_session_saved_before_signers_could_move_still_loads() {
+        let saved = serde_json::to_string(&sample()).unwrap();
+        assert!(!saved.contains("sign_in_relays"), "{saved}");
+        assert_eq!(serde_json::from_str::<Session>(&saved).unwrap(), sample());
+        assert_eq!(sample().sign_in_relays().unwrap(), ["wss://relay.example"]);
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn the_reader_never_gets_the_relays_the_signer_moved_to() {
+        let mut session = sample();
+        session.sign_in_relays = Some(vec!["wss://first.example".into()]);
+        let settings = session.reader_settings().unwrap();
+        let relays = settings.sign_in_relays().iter();
+        let relays: Vec<_> = relays.map(crate::reader::RelayAddress::as_str).collect();
+        assert_eq!(relays, ["wss://first.example"]);
     }
 
     #[cfg(feature = "reader")]
